@@ -194,6 +194,19 @@ const DEFAULT_REFERER = `${ORIGIN}/coc3/canvas/rightsmarket-h5-canvas/online/26x
 const DEFAULT_TASK_ID = 3157;
 const DEFAULT_CHANNEL_NO = 'P00000112150';
 
+// ---- 签到写入接口（2026-11-29 抓包会话 2026-11-29-091406 #10802 实测）----
+// ⚠️ 不是 task/sign —— 那个只服务「连续签到」类型，对本活动回
+//    -9018「配置错误，不是连续签到类型」（未签到状态下必然出现，不是偶发）。
+// 累计签到走 task/accumulateSign，body 有 5 个字段，缺任何一个都回 -102 参数错误：
+//   {"taskId":3157,"channelCode":"P00000050508","needLimit":0,
+//    "wtAc":"P00000050508_","wtAcId":"<随机 UUID>"}
+// 成功响应 resultCode:0，data 是**本次发放的奖励数组**（skuId/awardName/hasNum…）。
+const SIGN_PATH = 'task/accumulateSign';
+// 签到专用的渠道号，与抽奖的 channelNo 不是同一个值（实测）
+const SIGN_CHANNEL_CODE = 'P00000050508';
+// wtAc 的形态是 `${channelCode}_`（注意结尾下划线）
+const SIGN_WT_AC = `${SIGN_CHANNEL_CODE}_`;
+
 // 抽奖活动表（research/sanri-contract.md 第五节）。gateDays 只用于**文案**（说明门槛），
 // 是否可抽只认 residueLotteryCount —— 服务端才是权威，别用本地门槛替代它。
 const DEFAULT_ACTIVITIES = [
@@ -269,6 +282,7 @@ const CODE_CREDENTIAL = '40';             // 顶层凭证类业务码（code:"40
 //    "data":{"explain":"SCORE_REFUSE","level":5,"risk":true,"url":".../risk-verify/#/orderFail?..."}}
 // 判定用 explain==='SCORE_REFUSE' 或 risk===true，**不要**只看 code:-1 或 message 文案
 // （code:-1 是通用失败码，message 是给人看的自由文本，都可能变）。
+const CODE_SIGN_ALREADY = '-9014';   // 签到幂等：本日已签到（2026-11-29 实测）
 const CODE_RISK = '-1';
 const RISK_EXPLAIN = 'SCORE_REFUSE';
 // 风控冷却：命中后静默这么久（秒），期间不再发任何业务请求。
@@ -1364,6 +1378,9 @@ function classify(family, res) {
     // （research/sanri-contract.md §4.1）。不接这一条会把凭证失效误归成「未知业务码」，
     // 于是既不进凭证通道、也不累加 credFails —— 真号上就变成每天一条看不懂的「签到失败」。
     if (code === CODE_NESTED_CREDENTIAL) return done(KIND.CREDENTIAL, code);
+    // 签到幂等：本日已签到（实测 -9014「本日已签到,次日再来签到吧」）。
+    // 归 OK 但用独立码表达，调用方据此走「already」分支（不重复签到、不算失败）。
+    if (code === CODE_SIGN_ALREADY) return done(KIND.OK, code, '本日已签到');
     return done(KIND.UNKNOWN, code, '未知业务码');
   }
 
@@ -1535,17 +1552,58 @@ async function verifySigned(account, cfg, deps = {}) {
   return { status: 'unconfirmed', tries: attempts };
 }
 
+// 签到请求体（2026-11-29 抓包实测，缺任一字段 → -102 参数错误）
+// wtAcId 是每次请求随机的 UUID（实测同一次签到里 ticket 与它无关，服务端只当去重/追踪用）
+function signBody(cfg, wtAcId) {
+  return {
+    taskId: cfg.taskId,
+    channelCode: SIGN_CHANNEL_CODE,
+    needLimit: 0,
+    wtAc: SIGN_WT_AC,
+    wtAcId: wtAcId || crypto.randomUUID(),
+  };
+}
+
 // 签到：成功 / 疑似幂等 / 失败
 async function doSign(account, cfg, deps = {}) {
   if (cfg.dryRun) return { kind: 'dry_run', cls: null };
-  const res = await postWithRetry(account, cfg, 'task/sign', { taskId: cfg.taskId }, 0, deps);
+  // ⚠️ 用 task/accumulateSign（累计签到），不是 task/sign（连续签到）：
+  //    后者对本活动回 -9018「配置错误，不是连续签到类型」。
+  const res = await postWithRetry(account, cfg, SIGN_PATH, signBody(cfg), 0, deps);
   const cls = classify('task', res);
-  if (cls.ok) return { kind: 'ok', cls };
-  // 幂等码**未实测**：只有服务端 msg 明确说「已签到」才按幂等处理，其余未知码一律 fail-closed
+  // 幂等必须**先判**：-9014 的 classify 结果是 OK（那是「这条消息本身不是错误」的意思），
+  // 但它**不代表本次签到成功** —— 是我们来之前就已经签过了。若先走 ok 分支，
+  // 后面的回读复核会读到 signToday=true 并报「签到成功」，等于把别人的功劳记在自己头上，
+  // 还会让状态文件写 signDone=true（重跑时不再尝试）。
+  if (cls.code === CODE_SIGN_ALREADY) {
+    return { kind: 'already', cls, certain: true };
+  }
+  if (cls.ok) {
+    // 成功响应 data 是本次发放的奖励数组（skuId/awardName/hasNum）
+    return { kind: 'ok', cls, awards: extractSignAwards(res) };
+  }
+  // 未识别的幂等码兜底：只有服务端 msg 明确说「已签到」才按幂等处理，其余一律 fail-closed
   if (cls.kind === KIND.UNKNOWN && /已经?签到|重复签|今日.{0,4}签过/.test(cls.msg)) {
     return { kind: 'already', cls, uncertain: true };
   }
   return { kind: cls.kind, cls };
+}
+
+// 签到成功时把 data 里的奖励数组解析成 [{skuId, name, hasNum}]，用于通知文案。
+// 形状实测：{"resultCode":0,"data":[{"id":2316,"skuId":96261,"awardName":"抽话费",
+//   "skuName":"签到3天抽奖机会","hasNum":1,…}, …]}；拿不到就回空数组（不编造）。
+function extractSignAwards(res) {
+  const payload = (res && res.json) || parseJsonLoose(String((res && res.text) || ''));
+  const data = payload && payload.data;
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter((x) => x && typeof x === 'object')
+    .map((x) => ({
+      skuId: numOrNull(x.skuId),
+      name: str(x.skuName, str(x.awardName)),
+      hasNum: numOrNull(x.hasNum),
+    }))
+    .filter((x) => x.name);
 }
 
 async function runDraws(account, cfg, entry, today, deps = {}) {
@@ -1993,7 +2051,7 @@ async function runAccount(account, index, cfg, deps = {}) {
       reporter.lines.push(`❌ 签到请求失败（网络层）: ${noticeSafe(e && e.message ? e.message : e)}`);
     }
     if (signed) {
-      log(`${tag} task/sign → kind=${signed.kind}${signed.cls ? ` ${describeClass(signed.cls)}` : ''}`);
+      log(`${tag} ${SIGN_PATH} → kind=${signed.kind}${signed.cls ? ` ${describeClass(signed.cls)}` : ''}`);
 
       if (signed.kind === 'ok' || signed.kind === 'already') {
         signDone = true;
@@ -2012,6 +2070,14 @@ async function runAccount(account, index, cfg, deps = {}) {
             }
             log(`${tag} 签到复核通过（第 ${verified.tries} 次回读到 signToday=true，累计 ${accumulate === null ? '未知' : `${accumulate} 天`}）`);
             reporter.lines.push(`✅ 签到成功${accumulate !== null ? `（累计 ${accumulate} 天，已回读复核）` : '（已回读复核）'}`);
+            // 服务端在签到响应里直接告诉我们本次发了什么（实测返回奖励数组），
+            // 这比本地按 signDays 推导的「档位」可信，优先展示它。
+            const awards = Array.isArray(signed.awards) ? signed.awards : [];
+            if (awards.length) {
+              const desc = awards.map((a) => a.name).join('、');
+              log(`${tag} 本次发放: ${desc}`);
+              reporter.lines.push(`🎁 本次发放：${desc}`);
+            }
           } else if (verified.status === 'unconfirmed') {
             // 写接口空转：服务端说成功，但状态没变 → fail-closed，不能冒充成功
             signDone = false;
@@ -2616,6 +2682,35 @@ async function selfcheck() {
   // 5) 常量与门槛文案
   check('const-task-id', DEFAULT_TASK_ID, 3157);
   check('const-channel', DEFAULT_CHANNEL_NO, 'P00000112150');
+  // 签到接口契约（2026-11-29 抓包 #10802 实测）：不是 task/sign，而是 task/accumulateSign，
+  // 且 body 必须带 channelCode/wtAc/wtAcId —— 缺任一字段服务端回 -102 参数错误。
+  check('const-sign-path', SIGN_PATH, 'task/accumulateSign');
+  check('const-sign-path-not-task-sign', SIGN_PATH !== 'task/sign', true);
+  check('const-sign-channel', SIGN_CHANNEL_CODE, 'P00000050508');
+  check('const-sign-wtac', SIGN_WT_AC, 'P00000050508_');
+  const sb = signBody({ taskId: 3157 }, 'fixed-uuid');
+  check('sign-body-fields', Object.keys(sb).sort(), ['channelCode', 'needLimit', 'taskId', 'wtAc', 'wtAcId']);
+  check('sign-body-taskid', sb.taskId, 3157);
+  check('sign-body-channel', sb.channelCode, 'P00000050508');
+  check('sign-body-needlimit', sb.needLimit, 0);
+  check('sign-body-wtac', sb.wtAc, 'P00000050508_');
+  check('sign-body-wtac-id', sb.wtAcId, 'fixed-uuid');
+  // wtAcId 不传时必须自动生成（且两次不同，证明是随机 UUID 而不是常量）
+  const a1 = signBody({ taskId: 3157 }).wtAcId;
+  const a2 = signBody({ taskId: 3157 }).wtAcId;
+  check('sign-body-wtac-id-generated', typeof a1 === 'string' && a1.length >= 32, true);
+  check('sign-body-wtac-id-random', a1 !== a2, true);
+  // 签到成功的响应形状（抓包真实样本）：data 是奖励数组
+  check('sign-awards-parsed', extractSignAwards({ json: { resultCode: 0, data: [
+    { id: 2316, skuId: 96261, skuName: '签到3天抽奖机会', awardName: '抽话费', hasNum: 1 },
+    { id: 2317, skuId: 96262, skuName: '每签3天奖励', awardName: '抽流量', hasNum: 1 },
+  ] } }).map((x) => x.skuId), [96261, 96262]);
+  check('sign-awards-empty-when-null', extractSignAwards({ json: { resultCode: 0, data: null } }), []);
+  // 签到幂等码（2026-11-29 实测）：-9014「本日已签到,次日再来签到吧」
+  check('const-sign-already', CODE_SIGN_ALREADY, '-9014');
+  check('cls-sign-already-is-ok', C('task', { resultCode: -9014, msg: '本日已签到,次日再来签到吧' }).ok, true);
+  check('cls-sign-already-code-kept', C('task', { resultCode: -9014, msg: 'x' }).code, '-9014');
+  check('sign-awards-filter-nameless', extractSignAwards({ json: { resultCode: 0, data: [{ skuId: 1 }] } }), []);
   check('const-activities', DEFAULT_ACTIVITIES.map((a) => [a.id, a.gateDays]), [[17788, 2], [17789, 3], [17790, 3]]);
   check('gate-met', describeGate({ gateDays: 2 }, 2), '已满足累计 2 天');
   check('gate-unmet', describeGate({ gateDays: 3 }, 2), '需累计 3 天，当前 2 天');
@@ -2820,14 +2915,14 @@ async function selfcheck() {
           },
         });
       }
-      if (req.path === 'task/sign') { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
+      if (req.path === SIGN_PATH) { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
       if (req.path === 'lottery/residueLotteryCount') return reply({ code: '200', data: 0, success: true });
       throw new Error(`自检未覆盖的接口: ${req.path}`);
     };
     const cfg11 = makeTestCfg();
     const rep11 = await runAccount(fakeAccount(7), 0, cfg11,
       authDeps(fakeSign));
-    check('sign-false-sends-sign', hits.filter((p) => p === 'task/sign').length, 1);
+    check('sign-false-sends-sign', hits.filter((p) => p === SIGN_PATH).length, 1);
     check('sign-false-state', rep11.signState, 'signed');
     check('sign-false-accumulate', rep11.accumulateCount, 2);   // 来自回读，不是无脑 +1
     check('sign-false-verified-read', hits.filter((p) => p === 'task/getTaskSignInfo').length, 2);
@@ -2845,7 +2940,7 @@ async function selfcheck() {
       if (req.path === 'task/getTaskSignInfo') {
         return reply({ resultCode: 0, data: { accumulateCount: 1, signToday: false, skuList: [] } });
       }
-      if (req.path === 'task/sign') return reply({ resultCode: 0, msg: 'success', data: null });
+      if (req.path === SIGN_PATH) return reply({ resultCode: 0, msg: 'success', data: null });
       if (req.path === 'lottery/residueLotteryCount') return reply({ code: '200', data: 0, success: true });
       throw new Error(`自检未覆盖的接口: ${req.path}`);
     };
@@ -2974,7 +3069,7 @@ async function selfcheck() {
       if (req.path === 'task/getTaskSignInfo') {
         return reply({ resultCode: 0, data: { accumulateCount: 1, signToday: false, skuList: [] } });
       }
-      if (req.path === 'task/sign') return reply({ resultCode: -516, msg: '用户未登录或登录已失效', data: null });
+      if (req.path === SIGN_PATH) return reply({ resultCode: -516, msg: '用户未登录或登录已失效', data: null });
       throw new Error(`签到判凭证失效后不该再发请求: ${req.path}`);
     };
     const cfgSignCred = makeTestCfg();
@@ -3000,7 +3095,7 @@ async function selfcheck() {
       if (req.path === 'task/getTaskSignInfo') {
         return reply({ resultCode: 0, data: { accumulateCount: signedFlag ? 2 : 1, signToday: signedFlag, skuList: [] } });
       }
-      if (req.path === 'task/sign') { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
+      if (req.path === SIGN_PATH) { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
       throw new Error(`自检未覆盖的接口: ${req.path}`);
     };
     const cfgVerify = makeTestCfg();
@@ -3066,7 +3161,7 @@ async function selfcheck() {
       if (req.path === 'task/getTaskSignInfo') {
         return reply({ resultCode: 0, data: { accumulateCount: 2, signToday: false, skuList: [] } });
       }
-      if (req.path === 'task/sign') throw new SanriError(KIND.NETWORK, '模拟超时');
+      if (req.path === SIGN_PATH) throw new SanriError(KIND.NETWORK, '模拟超时');
       if (req.path === 'lottery/residueLotteryCount') {
         return reply({ code: '200', data: JSON.parse(req.body).activityId === 17790 ? 1 : 0, success: true });
       }
@@ -3144,13 +3239,13 @@ async function selfcheck() {
       if (req.path === 'task/getTaskSignInfo') {
         return reply({ resultCode: 0, data: { accumulateCount: signedFlag ? 2 : 1, signToday: signedFlag, skuList: [] } });
       }
-      if (req.path === 'task/sign') { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
+      if (req.path === SIGN_PATH) { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
       throw new Error(`自检未覆盖的接口: ${req.path}`);
     };
     const cfgCross2 = makeTestCfg({ state: stCross2 });
     const repCross2 = await runAccount(fakeAccount(21), 0, cfgCross2,
       authDeps(fakeCrossDone));
-    check('crossday2-sign-sent', hitsDone.filter((p) => p === 'task/sign').length, 1);
+    check('crossday2-sign-sent', hitsDone.filter((p) => p === SIGN_PATH).length, 1);
     check('crossday2-sign-state', repCross2.signState, 'signed');
     check('crossday2-residue-queries', hitsDone.filter((p) => p === 'lottery/residueLotteryCount').length, 4);
     check('crossday2-not-skipped', repCross2.lines.some((l) => l.includes('今日已有结论')), false);
@@ -3258,7 +3353,7 @@ async function selfcheck() {
       if (req.path === 'task/getTaskSignInfo') {
         return reply({ resultCode: 0, data: { accumulateCount: signedFlag ? 2 : 1, signToday: signedFlag, skuList: [] } });
       }
-      if (req.path === 'task/sign') { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
+      if (req.path === SIGN_PATH) { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
       if (req.path === 'lottery/lottery') {
         return reply({ code: '200', msg: '操作成功', data: { prizeName: '100MB流量券' }, success: true });
       }
@@ -3342,7 +3437,7 @@ async function selfcheck() {
               data: { accumulateCount: signedFlag ? accAfter : accBefore, signToday: signedFlag, skuList },
             });
           }
-          if (req.path === 'task/sign') { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
+          if (req.path === SIGN_PATH) { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
           throw new Error(`自检未覆盖的接口: ${req.path}`);
         }));
       return repA;
@@ -3366,7 +3461,7 @@ async function selfcheck() {
         if (req.path === 'task/getTaskSignInfo') {
           return reply({ resultCode: 0, data: { signToday: signedFlag, skuList: [] } });   // 没有 accumulateCount
         }
-        if (req.path === 'task/sign') { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
+        if (req.path === SIGN_PATH) { signedFlag = true; return reply({ resultCode: 0, msg: 'success', data: null }); }
         throw new Error(`自检未覆盖的接口: ${req.path}`);
       }));
     check('null-acc-stays-null', repNullAcc.accumulateCount, null);
@@ -3417,7 +3512,7 @@ async function selfcheck() {
           reads.push(1);
           return reply({ resultCode: 0, data: { accumulateCount: 1, signToday: false, skuList: [] } });
         }
-        if (req.path === 'task/sign') return reply({ resultCode: 0, msg: 'success', data: null });
+        if (req.path === SIGN_PATH) return reply({ resultCode: 0, msg: 'success', data: null });
         throw new Error(`自检未覆盖的接口: ${req.path}`);
       }, { sleep: async (ms) => { waits.push(ms); } }));
     check('verify-attempts-respected', reads.length, 1 + 2);   // 首读 + cfg.verifyAttempts
@@ -3996,6 +4091,11 @@ module.exports = {
   markRiskCooldown,
   RISK_COOLDOWN_SEC,
   RISK_EXPLAIN,
+  SIGN_PATH,
+  SIGN_CHANNEL_CODE,
+  SIGN_WT_AC,
+  signBody,
+  extractSignAwards,
   MINT_MAX_PER_DAY,
   LOGIN_URL,
   redact,
