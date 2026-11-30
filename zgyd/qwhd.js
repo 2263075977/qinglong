@@ -82,7 +82,21 @@ const MINT_UA = 'ChinaMobile/12.5.7 (iPhone; iOS 27.0.1; Scale/3.00)';
 // 限频/风控（对齐社区实测阈值：同号 1 分钟内重复现签 → 233031；频繁 → 214100 → 214103 需人脸解封）
 const MINT_MIN_INTERVAL_SEC = 600;
 const MINT_MAX_PER_DAY = 3;
-const MINT_RISK_SILENCE_SEC = { '233031': 600, '214100': 7200, '214103': 86400, '213245': 7200 };
+// 注意：213245 **不**在这里 —— 它不是风控，用户重登后应当让下一轮立刻能试（cron 仅每天两次，无需静默）
+const MINT_RISK_SILENCE_SEC = { '233031': 600, '214100': 7200, '214103': 86400 };
+// 下面两个码**不是**风控、也**不是**模板过期（zgyd/sanri.js 2026-11-25/26 实测）：
+//   213245 = 一键登录旧通道临时不可用（在 App 内正常做一次账号登录后即恢复；重抓模板没用）
+//   110001 = 运营商网络/设备绑定（容器出口做不到）
+// 它们属**外部依赖问题**：不判账号失败、不进 errors、不改退出码；
+// 文案里不得出现「已失效 / 重新登录 / 过期」，否则会灌进失效提醒 Bot，诱导用户重抓一个不可能成功的模板。
+const MINT_CLOSED_CODES = new Set(['213245']);
+const MINT_NETWORK_CODES = new Set(['110001']);
+const MINT_EXTERNAL_HINT = {
+  '213245': '一键登录通道临时不可用（非模板问题，重抓模板无用）',
+  '110001': '运营商网络/设备绑定拒绝（容器出口做不到，需手机蜂窝网络）',
+};
+const MINT_EXTERNAL_HOWTO = '下一步: 在手机「中国移动」App 里正常打开一次并完成账号登录，'
+  + '通道恢复后下一轮会自动签到（模板无需重抓）';
 
 // 下游 Node-RED 分流关键词（与 .trellis/spec/qinglong/logging-and-notify.md 一致）
 const ALERT_KEYWORDS = '已失效,无效用户,失效,cookie失效,ck失效,登录失效,账号失效,账号过期,重新登录,发生异常,invalid,expired';
@@ -414,6 +428,12 @@ async function mintAppSession(account, cfg, state) {
       ms.blockedUntil = now + silence;
       ms.blockedCode = retCode;
     }
+    if (MINT_CLOSED_CODES.has(retCode)) {
+      throw new QwhdError('mint_closed', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+    }
+    if (MINT_NETWORK_CODES.has(retCode)) {
+      throw new QwhdError('mint_network', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+    }
     throw new QwhdError('credential', `现签失败 retCode=${retCode}(${retDesc})`);
   }
 
@@ -672,7 +692,7 @@ async function notify(title, content) {
 
 async function runAccount(account, index, cfg) {
   const tag = `账号${index + 1}(yx=${account.yx})`;
-  const reporter = { tag, yx: account.yx, ok: false, lines: [], errors: [], invalid: [], warnings: [] };
+  const reporter = { tag, yx: account.yx, ok: false, lines: [], errors: [], invalid: [], external: [], warnings: [] };
   log(`—— ${tag} 开始`);
 
   try {
@@ -684,6 +704,14 @@ async function runAccount(account, index, cfg) {
     }
     cfg.sessionToken = await mintSessionToken(account, cfg, appToken);
   } catch (e) {
+    if (e instanceof QwhdError && (e.type === 'mint_closed' || e.type === 'mint_network')) {
+      // 外部依赖问题：不是账号/模板的问题，别让用户去重抓
+      logWarn(`${tag} ⚠️ 未签到: ${e.message}`);
+      reporter.external.push(noticeSafe(e.message));
+      reporter.lines.push(`⚠️ 未签到: ${noticeSafe(e.message)}`);
+      reporter.lines.push(`   ${MINT_EXTERNAL_HOWTO}`);
+      return reporter;
+    }
     if (e instanceof QwhdError && e.type === 'credential') {
       // 服务端原文只进面板日志；通知里用自有文案（外部文本进正文必须收口）
       logErr(`${tag} ❌ 换票失败: ${e.message}`);
@@ -756,9 +784,12 @@ function renderSummary(reporters) {
   const okCount = reporters.filter((r) => r.ok).length;
   const invalidCount = reporters.filter((r) => r.invalid.length).length;
   // 标题不写「成功 N」当存在凭证类失败时，避免与正文的失效关键词自相矛盾
+  const extCount = reporters.filter((r) => r.external && r.external.length).length;
   const head = invalidCount
     ? `⚠️ 有 ${invalidCount} 个账号需要重新抓取换票信息`
-    : `完成 ${okCount}/${reporters.length}`;
+    : extCount
+      ? `⚠️ 有 ${extCount} 个账号因外部依赖未能签到（通道/网络，非配置问题）`
+      : `完成 ${okCount}/${reporters.length}`;
   const lines = [head, ''];
   for (const r of reporters) {
     lines.push(`【${r.tag}】${r.ok ? '成功' : '失败'}`);
@@ -782,10 +813,11 @@ function loadState(file) {
     const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (raw && raw.date === today && raw.signed && raw.notified) {
       if (!raw.notifiedErr) raw.notifiedErr = {}; // 兼容旧状态文件
+      if (!raw.notifiedExt) raw.notifiedExt = {};
       return raw;
     }
   } catch { /* 文件不存在/损坏都当空状态 */ }
-  return { date: today, signed: {}, notified: {}, notifiedErr: {} };
+  return { date: today, signed: {}, notified: {}, notifiedErr: {}, notifiedExt: {} };
 }
 
 function saveState(file, state) {
@@ -801,15 +833,20 @@ function saveState(file, state) {
 function applyResults(state, accounts, reporters) {
   const alert = [];
   const errors = [];
+  const external = [];
+  if (!state.notifiedExt) state.notifiedExt = {};
   for (const r of reporters) {
     if (r.ok) state.signed[r.yx] = true;
     if (r.invalid.length) {
       if (!state.notified[r.yx]) { state.notified[r.yx] = true; alert.push(r); }
+    } else if (r.external && r.external.length) {
+      // 外部依赖（一键登录通道/运营商网络）：每天只提醒一次，且不改退出码
+      if (!state.notifiedExt[r.yx]) { state.notifiedExt[r.yx] = true; external.push(r); }
     } else if (!r.ok) {
       if (!state.notifiedErr[r.yx]) { state.notifiedErr[r.yx] = true; errors.push(r); }
     }
   }
-  return { alert, errors, allSigned: accounts.every((a) => state.signed[a.yx]) };
+  return { alert, errors, external, allSigned: accounts.every((a) => state.signed[a.yx]) };
 }
 
 // 状态文件默认位置：优先青龙的持久可写目录 /ql/data/config（脚本目录可能被"订阅/同步"整个覆盖，
@@ -868,7 +905,7 @@ async function main() {
     if (i < pending.length - 1) await sleep(1000);
   }
 
-  const { alert, errors, allSigned } = applyResults(state, accounts, reporters);
+  const { alert, errors, external, allSigned } = applyResults(state, accounts, reporters);
   saveState(cfg.stateFile, state);
 
   // 1) 凭证类失败：每个账号每天只告警一次，其余轮次静默等用户重抓 blob
@@ -894,6 +931,17 @@ async function main() {
     const content = out.join('\n').trim();
     if (cfg.push) await notify(title, content);
     else log(`\n${title}\n${content}`);
+    process.exitCode = 0;
+    return;
+  }
+
+  // 2.5) 外部依赖（通道/网络）：提醒一次，但不改退出码（不是用户能修的东西）
+  if (external.length) {
+    const { title, content } = renderSummary(external);
+    if (cfg.push) await notify(`${TASK_TITLE} 未完成`, content);
+    else log(`
+${TASK_TITLE} 未完成
+${content}`);
     process.exitCode = 0;
     return;
   }
@@ -1010,6 +1058,31 @@ function selfcheck() {
   check('apptoken-has-secure', /Secure/.test(appTok), true);
   check('apptoken-has-ticket', /ticketID=SuZhou/.test(appTok), true);
   check('apptoken-reject-nonjsession', buildAppToken('UID=mhrz00; Secure'), null);
+
+  // 8.3) 现签拒绝码的分类：213245/110001 属外部依赖，不得进失效分流
+  check('mint-closed-set', MINT_CLOSED_CODES.has('213245'), true);
+  check('mint-network-set', MINT_NETWORK_CODES.has('110001'), true);
+  check('mint-closed-not-network', MINT_NETWORK_CODES.has('213245'), false);
+  const extRep = [{
+    tag: '账号1(yx=1)', yx: '1', ok: false, lines: [
+      `⚠️ 未签到: ${MINT_EXTERNAL_HINT['213245']}（retCode=213245）`, `   ${MINT_EXTERNAL_HOWTO}`,
+    ], errors: [], invalid: [], external: [MINT_EXTERNAL_HINT['213245']], warnings: [],
+  }];
+  const extSum = renderSummary(extRep);
+  const extText = `${TASK_TITLE} 未完成\n${extSum.content}`;
+  check('mint-closed-no-alert-routing', matchesAlertRouting(extText), false);
+  check('mint-closed-head', extSum.content.includes('外部依赖'), true);
+  check('mint-closed-howto', extSum.content.includes('完成账号登录'), true);
+
+  // 外部依赖只提醒一次（不进 errors / invalid），且不算签名成功
+  const stExt = { date: ymdShanghai(), signed: {}, notified: {}, notifiedErr: {}, notifiedExt: {} };
+  const x1 = applyResults(stExt, [{ yx: '1' }], [extRep[0]]);
+  const x2 = applyResults(stExt, [{ yx: '1' }], [extRep[0]]);
+  check('ext-first-notify', x1.external.length, 1);
+  check('ext-second-silent', x2.external.length, 0);
+  check('ext-not-invalid', x1.alert.length, 0);
+  check('ext-not-error', x1.errors.length, 0);
+  check('ext-not-signed', stExt.signed['1'], undefined);
 
   // 8.5) 状态文件与通知节流：签名/告警都必须每天只做一次
   const os = require('node:os');
