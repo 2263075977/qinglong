@@ -367,6 +367,17 @@ function mintState(state, yx) {
   return state.mint[yx];
 }
 
+// 静默闸门（纯函数，便于自检）：blocked=true 表示仍在真静默期内；
+// cleared=true 表示清掉了一条「该码已不再静默」的历史记录（旧版曾把 213245 也写进来）。
+function mintBlockGate(ms, now) {
+  if (!(ms.blockedUntil > now)) return { blocked: false, cleared: false };
+  if (MINT_RISK_SILENCE_SEC[ms.blockedCode]) return { blocked: true, cleared: false };
+  const clearedCode = ms.blockedCode;
+  ms.blockedUntil = 0;
+  ms.blockedCode = '';
+  return { blocked: false, cleared: true, clearedCode };
+}
+
 // 现签一张 App 网关会话，返回 appTokenLogin 需要的 token 串
 async function mintAppSession(account, cfg, state) {
   const tpl = account.mint;
@@ -375,8 +386,12 @@ async function mintAppSession(account, cfg, state) {
   }
   const ms = mintState(state, account.yx);
   const now = Math.floor(Date.now() / 1000);
-  if (ms.blockedUntil > now) {
+  const gate = mintBlockGate(ms, now);
+  if (gate.blocked) {
     throw new QwhdError('credential', `现签被风控静默中（${ms.blockedCode}，剩余 ${Math.ceil((ms.blockedUntil - now) / 60)} 分钟）`);
+  }
+  if (gate.cleared) {
+    log(`状态文件里有一条旧版写入的静默记录（code=${gate.clearedCode}），该码已不再静默，已自动清除`);
   }
   if (now - ms.lastTs < MINT_MIN_INTERVAL_SEC) {
     throw new QwhdError('credential', `距上次现签不足 ${MINT_MIN_INTERVAL_SEC / 60} 分钟，本轮跳过`);
@@ -1083,6 +1098,17 @@ function selfcheck() {
   check('ext-not-invalid', x1.alert.length, 0);
   check('ext-not-error', x1.errors.length, 0);
   check('ext-not-signed', stExt.signed['1'], undefined);
+
+  // 8.4) 静默闸门：真风控码仍拦；旧版误写的 213245 自愈清除
+  const now0 = 1000000;
+  check('gate-open', mintBlockGate({ blockedUntil: 0, blockedCode: '' }, now0).blocked, false);
+  check('gate-risk-blocked', mintBlockGate({ blockedUntil: now0 + 60, blockedCode: '214103' }, now0).blocked, true);
+  const staleMs = { blockedUntil: now0 + 3600, blockedCode: '213245' };
+  const g = mintBlockGate(staleMs, now0);
+  check('gate-stale-cleared', g.blocked, false);
+  check('gate-stale-cleared-flag', g.cleared, true);
+  check('gate-stale-ms-reset', staleMs.blockedUntil, 0);
+  check('gate-expired', mintBlockGate({ blockedUntil: now0 - 1, blockedCode: '214103' }, now0).blocked, false);
 
   // 8.5) 状态文件与通知节流：签名/告警都必须每天只做一次
   const os = require('node:os');
