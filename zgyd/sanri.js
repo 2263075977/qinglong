@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// cron: 35 8 * * *
+// cron: 35 8,12,16,20 * * *
 // new Env('中国移动幸运三日签');
 // description: 中国移动 App「幸运三日签」每日签到 + 累计抽奖（COC3 画布活动；token 优先、现签兜底）
 /**
@@ -93,10 +93,13 @@
  *   SANRI_ACTIVITIES=<JSON> 抽奖活动表，默认三个活动（见 DEFAULT_ACTIVITIES）
  *   SANRI_REFERER=<URL>     referer 头，默认当月活动页 URL（pageKey 按月份换批次，换不动就改这里）
  *
- * 为什么 cron 是「每天一次」（2026-11-26 定稿）
- *   现签（③）可用时，token 随用随取，不需要高频撞窗口 —— 见下面「mint 为什么降级成兜底」的复核结论。
- *   早期曾用「每 10 分钟」，那是因为当时只有 Surge 捡 token 一条路，token 只有约 30 分钟寿命，必须高频撞上
- *   「用户打开活动页那一刻」。若你日后**只能**靠 Surge（容器连不到 autoLogin），再改回每 10 分钟。
+ * 为什么 cron 是「每天 4 次」（2026-11-30 定稿）
+ *   签到没有时间窗口，本来每天一次就够。改多次**只为 213245**：
+ *   一键登录依赖 App 侧活跃，约 24 小时不打开 App 运营商侧认证就不活跃了，
+ *   早上 8:35 那一次撞上就全天白给（2026-11-30 实测：08:30 qwhd 与 08:35 sanri 同时 213245）。
+ *   命中后静默 30 分钟，所以一天 4 次 = 用户随时打开一次 App，最多 4 小时内自动签上。
+ *   ⚠️ 高频 ≠ 高频请求：状态文件记当天结论，**当天已签完 + 三个抽奖活动都有结论 → 后续运行零请求**。
+ *   若你只想每天一次，把 cron 改回 `35 8 * * *` 即可（代价是 App 侧不活跃那天会整天失败）。
  *   签到本身**没有时间窗口**（不像周三充值日要抢 8:00 整点），所以「什么时候撞上」不影响结果。
  *   ⚠️ 高频 ≠ 高频请求：状态文件记当天结论，**当天已签完 + 三个抽奖活动都有结论 → 后续运行
  *      零请求、零通知**直接跳过。真正会撞到业务接口的只有"当天第一次且拿到了新 token"那一轮。
@@ -259,13 +262,23 @@ const MINT_RISK_SILENCE_SEC = {
   '233031': 600, // 同号 1 分钟内重复现签
   '214100': 7200, // 请求疑似存在风险
   '214103': 86400, // 登录过于频繁（需人脸识别，可能连带封 App）
-  '213245': 7200, // 一键登录旧通道已关闭（不是风控，但我们也不该每 10 分钟去打一次）
+  // 213245 不再走这张表：它是「需 App 激活」的可恢复状态，用 MINT_INACTIVE 的短静默（见下）
   '110001': 3600, // 运营商网络/设备绑定 —— 换网络后可能恢复，所以只静默 1 小时
 };
 // 现签通道被服务端关掉/被运营商绑定的两个码（2026-11-25 实测，研究文档 §8.8–8.9）。
 // 它们**不是**用户的 mint 模板过期：重抓模板一点用都没有，所以单独分类，文案不得出现
 // 「已失效 / 重新登录」，否则会把「通道关闭」灌进失效提醒 Bot（logging-and-notify.md）。
-const MINT_CLOSED_CODES = new Set(['213245']);   // 一键登录旧通道已关闭
+// 213245「该手机号码登录已过期，请重新登录」的真实语义（2026-11-30 复盘）：
+//   一键登录（本机号码认证）依赖 App 侧活跃。约 24 小时不打开 App，运营商侧这张认证就不活跃了，
+//   脚本再怎么重试都是 213245；**用户打开一次 App（或重新登录）就恢复**。
+// 所以它是**可恢复**状态，不是「通道关闭」—— 旧代码把它归 MINT_CLOSED（永久放弃）是错的，
+// 导致「早上 8:35 跑一次撞上不活跃 → 整天不再重试 → 当天白给」。
+// 实测证据：11-28 213245 → 用户重登 → 11-29 成功；11-29 未开 App → 11-30 又 213245（qwhd 同码）。
+const MINT_INACTIVE_CODES = new Set(['213245']);
+// 命中 213245 后的静默时长（秒）。取 30 分钟：够短，配合「cron 每天多次」能在用户打开 App 后
+// 的一两个小时内自动恢复；够长，不至于每 10 分钟打一次运营商网关。
+const MINT_INACTIVE_SILENCE_SEC = 1800;
+const MINT_CLOSED_CODES = new Set([]);   // 历史保留：当前没有任何码归此类
 const MINT_NETWORK_CODES = new Set(['110001']);  // 运营商网络绑定：必须在手机蜂窝网络下由 App 完成
 // 签到后回读复核的窗口（见文件头「回读复核」段）：6 次尝试 = 1 次首读 + 5 次等待 ≈ 12.5s。
 // 依据 error-handling.md「快照要轮询读」的实测：3 次 × 2~3s（≈8s）不够，会造出假阴性告警。
@@ -307,7 +320,8 @@ const KIND = {
   UNKNOWN: 'unknown',
   LOGIN: 'login_failed',   // 现签第二步被拒（code 非 "0"，如 40006 ticket 过期）
   THROTTLED: 'throttled',  // 现签被本地纪律/风控码静默 —— 正常跳过，不进通知
-  MINT_CLOSED: 'mint_closed',   // 现签旧通道已被服务端关闭（213245）—— 重抓模板没用
+  MINT_CLOSED: 'mint_closed',   // 现签旧通道已被服务端关闭（历史结论，现不再使用，保留兼容旧状态文件）
+  MINT_INACTIVE: 'mint_inactive', // 213245：一键登录在运营商侧不活跃，需 App 侧激活 —— **可恢复**
   MINT_NETWORK: 'mint_network', // 现签被运营商网络/设备绑定拒（110001）—— 容器出口做不到
   NO_CREDENTIAL: 'no_credential', // 三条来源全都没拿到 token —— 零业务请求
   RISK: 'risk_refused',   // 风控评分拒绝（SCORE_REFUSE）—— 不是凭证问题，冷却后重试
@@ -463,6 +477,15 @@ const MSG_MISSING = [
 // 三条来源全部拿不到 token 时的可执行下一步（**零业务请求**退出）。
 // ⚠️ 这段文案自身**不得**命中失效分流关键词（`已失效|重新登录|发生异常|invalid|expired`）：
 //    它说的是「本次没拿到凭证」，不是「你的凭证失效了」——用户要做的动作是「去开页面 / 填变量」。
+// 213245 的处置指引：核心是「去 App 里激活一键登录」，不是重抓模板、也不是重新登录。
+// ⚠️ 文案纪律：这里**不能出现**「失效 / 已失效 / 重新登录 / 账号过期 / invalid / expired」
+// （logging-and-notify.md 的分流关键词表）。第一版写了「约 24 小时不打开 App 就会失效」，
+// 当场被自检的 matchesAlertRouting 断言抓住 —— 那条断言是有牙齿的，别绕过它。
+const MINT_INACTIVE_HOWTO = [
+  '   · 一键登录（本机号码认证）依赖 App 侧活跃，约 24 小时不打开 App，运营商侧这张认证就会过期',
+  '   · 现在做：手机打开一次「中国移动」App（停在首页即可；必要时退出后点「本机号码一键登录」）',
+  '   · 之后本脚本会自动恢复：命中后静默 30 分钟，下一轮 cron 会重试，无需改任何配置',
+];
 const NO_CRED_HOWTO = [
   ' 1. 手机打开「中国移动」App → 幸运三日签活动页（刷新一次，页面登录后才会带 phone 头）',
   ' 2. 抓包工具里找 dev.coc.10086.cn 的 POST 请求，复制请求头 phone 的值（实测 36 字符，形如 T8QI…0524）',
@@ -1216,6 +1239,13 @@ async function mintAppTicket(account, cfg, deps = {}) {
     if (MINT_CLOSED_CODES.has(retCode)) {
       throw new SanriError(KIND.MINT_CLOSED, `一键登录旧通道已被服务端关闭（retCode=${retCode}）`);
     }
+    if (MINT_INACTIVE_CODES.has(retCode)) {
+      // 可恢复：静默 30 分钟后可再试（不是永久放弃）
+      ms.blockedUntil = now + MINT_INACTIVE_SILENCE_SEC;
+      ms.blockedCode = retCode;
+      throw new SanriError(KIND.MINT_INACTIVE,
+        `一键登录在运营商侧不活跃（retCode=${retCode}）`);
+    }
     if (MINT_NETWORK_CODES.has(retCode)) {
       throw new SanriError(KIND.MINT_NETWORK,
         `运营商侧拒绝（retCode=${retCode}）：一键登录需在手机蜂窝网络下由 App 完成，容器出口做不到`);
@@ -1865,6 +1895,20 @@ async function runAccount(account, index, cfg, deps = {}) {
     // 处置相同：**未拿到可用凭证**，零业务请求，给出 4 步可执行指引。
     // 它们不是用户的凭证失效：文案不得出现「已失效 / 重新登录」（要么灌进失效 Bot，
     // 要么害用户去重抓一个不可能成功的模板）。
+    // 213245：一键登录在运营商侧不活跃 —— **可恢复**，且用户知道就能自己解决。
+    // 处置要点（与上面几个码不同）：
+    //   · 要通知：用户不知道「打开一次 App」就永远好不了，静默等于永久失败
+    //   · 但不进失效 Bot：文案不得出现「已失效 / 重新登录」，否则会被灌进失效提醒，
+    //     而且「重新登录」在这里不是唯一动作（打开 App 就够）
+    //   · 静默 30 分钟（mintAppTicket 里写 blockedUntil），配合 cron 每天多次自动恢复
+    if (e instanceof SanriError && e.type === KIND.MINT_INACTIVE) {
+      reporter.kind = e.type;
+      reporter.noCredential = true;
+      logErr(`${reporter.tag} ⚠️ 未拿到可用凭证（${e.message}），本次零业务请求`);
+      reporter.lines.push(`⚠️ 本次未拿到凭证（${noticeSafe(e.message)}），零业务请求`);
+      reporter.lines.push(...MINT_INACTIVE_HOWTO);
+      return reporter;
+    }
     if (e instanceof SanriError && (e.type === KIND.MINT_CLOSED || e.type === KIND.MINT_NETWORK
       || e.type === KIND.NO_CREDENTIAL)) {
       reporter.kind = e.type;   // mint_closed / mint_network / no_credential —— 分类本身要能看见
@@ -2310,8 +2354,9 @@ function buildNotice(reporters, cfg) {
   // cron 是每 10 分钟 ⇒ 同一份凭证失效会反复碰到；通知已按「每账号每天一次」节流（throttleNotice），
   // 但重跑命令仍然要写在正文里（手动重跑是拿到新 token 后最快的验证方式）。
   if (problems.length) {
-    lines.push('👉 本脚本 cron 是 */10 * * * *（每 10 分钟扫一次 Surge，撞上页面登录那一刻）');
-    lines.push(`👉 拿到新 token / 排障后请手动重跑: ${RERUN_CMD}`);
+    // 不再写死 "*/10 扫 Surge"：现签可用时 cron 是每天一次，Surge 也多数不配。
+    // 只给「怎么手动重跑」这条永远成立的信息。
+    lines.push(`👉 排障后请手动重跑: ${RERUN_CMD}`);
   }
 
   lines.push(`执行时间: ${hhmmShanghai()}（北京时间）`);
@@ -3945,7 +3990,9 @@ async function selfcheck() {
   // 31) mint 的两个「通道性」拒绝码归到新分类，且文案**不命中**失效分流关键词
   {
     const cases = [
-      ['213245', KIND.MINT_CLOSED, '一键登录旧通道已被服务端关闭'],
+      // 213245 于 2026-11-30 从 MINT_CLOSED 改为 MINT_INACTIVE：
+      // 它是「App 侧一键登录不活跃」的可恢复状态，不是通道关闭（证据见 MINT_INACTIVE_CODES 注释）
+      ['213245', KIND.MINT_INACTIVE, '一键登录在运营商侧不活跃'],
       ['110001', KIND.MINT_NETWORK, '运营商侧拒绝'],
     ];
     for (const [code, kind, wording] of cases) {
@@ -3964,6 +4011,23 @@ async function selfcheck() {
       // 关键：不得灌进失效提醒 Bot（服务端 retDesc 自带的「请重新登录」也绝不能漏进来）
       check(`mint-${code}-no-alert`, matchesAlertRouting(all), false);
       check(`mint-${code}-rerun`, all.includes(RERUN_CMD), true);
+    }
+    // 213245 额外断言（2026-11-30）：必须告诉用户「去打开 App」，且静默时长是可恢复的 30 分钟
+    {
+      const d2 = authDeps(() => { throw new Error('x'); }, { mint: () => mintReply('213245', '请重新登录') });
+      const cfg2 = makeTestCfg();
+      const rep2 = await runAccount(fakeAccount(46), 0, cfg2, d2);
+      const n2 = buildNotice([rep2], cfg2);
+      const all2 = `${n2.title}
+${n2.content}`;
+      check('mint-inactive-openapp', all2.includes('打开一次'), true);
+      check('mint-inactive-no-closed-wording', all2.includes('通道已被服务端关闭'), false);
+      check('mint-inactive-cooldown', MINT_INACTIVE_SILENCE_SEC, 1800);
+      check('mint-inactive-codes', [...MINT_INACTIVE_CODES], ['213245']);
+      check('mint-closed-empty', MINT_CLOSED_CODES.size, 0);
+      const ms2 = cfg2.state.mint && Object.values(cfg2.state.mint)[0];
+      check('mint-inactive-blocked-set', Boolean(ms2 && ms2.blockedUntil > 0), true);
+      check('mint-inactive-blocked-code', ms2 && ms2.blockedCode, '213245');
     }
     // 其它 retCode 保持既有分类（非静默 → 凭证通道）
     const dOther = authDeps(() => { throw new Error('x'); }, { mint: () => mintReply('999999', '其他') });
@@ -4117,6 +4181,8 @@ module.exports = {
   NO_CRED_HOWTO,
   MSG_NEED_PHONE,
   MINT_CLOSED_CODES,
+  MINT_INACTIVE_CODES,
+  MINT_INACTIVE_SILENCE_SEC,
   MINT_NETWORK_CODES,
   ORIGIN_HOST,
   DEFAULT_TOKEN_MAX_AGE_MIN,
