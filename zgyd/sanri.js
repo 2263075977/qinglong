@@ -1152,6 +1152,21 @@ function buildAppTicket(setCookieValue) {
 
 // ① autoLogin：现签一张 App 网关会话，返回 userLoginV2 需要的 ticket（完整 Set-Cookie 串）
 // 风控纪律跟 czrhd 一模一样（两次间隔 600s / 每天 3 次 / 风控码静默），静默状态落状态文件。
+// 静默闸门（纯函数，便于离线断言）。
+// 301 行的 MINT_RISK_SILENCE_SEC 才是「真风控」表；213245 已从那张表移出（见 MINT_INACTIVE_CODES）。
+// 因此：若状态文件里还留着**旧版代码**写入的 213245 长静默（2 小时），这里要自愈清掉 ——
+// 否则用户重登 App 之后还得干等到期，表现为「明明能签却一直跳过」
+// （2026-11-30 实跑踩到：8:35 旧版写了 2 小时，09:20 手动触发仍被挡 75 分钟）。
+// qwhd 的 8cfe53b 是同一个修复，两边保持同构。
+function mintBlockGate(ms, now) {
+  if (!(ms && ms.blockedUntil > now)) return { blocked: false, cleared: false };
+  if (MINT_RISK_SILENCE_SEC[ms.blockedCode]) return { blocked: true, cleared: false };
+  const clearedCode = ms.blockedCode;
+  ms.blockedUntil = 0;
+  ms.blockedCode = '';
+  return { blocked: false, cleared: true, clearedCode };
+}
+
 async function mintAppTicket(account, cfg, deps = {}) {
   const tpl = account.mint;
   if (!tpl || !tpl.xk) {
@@ -1159,9 +1174,13 @@ async function mintAppTicket(account, cfg, deps = {}) {
   }
   const ms = mintState(cfg.state, account.fp);
   const now = Math.floor(Date.now() / 1000);
-  if (num(ms.blockedUntil, 0) > now) {
+  const gate = mintBlockGate(ms, now);
+  if (gate.blocked) {
     const left = Math.ceil((num(ms.blockedUntil, 0) - now) / 60);
     throw new SanriError(KIND.THROTTLED, `现签风控静默中（code=${str(ms.blockedCode, '?')}，剩余 ${left} 分钟），本轮跳过`);
+  }
+  if (gate.cleared) {
+    log(`状态文件里有一条旧版写入的静默记录（code=${gate.clearedCode}），该码已不再长静默，已自动清除`);
   }
   if (now - num(ms.lastTs, 0) < MINT_MIN_INTERVAL_SEC) {
     // 把上一次的真实失败原因带出来：否则「失败 → 被节流跳过 → 原因永远看不到」，
@@ -4028,6 +4047,18 @@ ${n2.content}`;
       const ms2 = cfg2.state.mint && Object.values(cfg2.state.mint)[0];
       check('mint-inactive-blocked-set', Boolean(ms2 && ms2.blockedUntil > 0), true);
       check('mint-inactive-blocked-code', ms2 && ms2.blockedCode, '213245');
+      // 自愈：旧版代码给 213245 写过 2 小时长静默，重登 App 后不该再干等（2026-11-30 实跑踩到）
+      const now0 = 1000000;
+      check('gate-open', mintBlockGate({ blockedUntil: 0, blockedCode: '' }, now0).blocked, false);
+      const stale = { blockedUntil: now0 + 5400, blockedCode: '213245' };
+      const gStale = mintBlockGate(stale, now0);
+      check('gate-stale-not-blocked', gStale.blocked, false);
+      check('gate-stale-cleared', gStale.cleared, true);
+      check('gate-stale-reset', stale.blockedUntil, 0);
+      // 真风控码仍必须拦（不能把自愈做成「什么都不拦」）
+      check('gate-risk-still-blocked', mintBlockGate({ blockedUntil: now0 + 60, blockedCode: '214103' }, now0).blocked, true);
+      check('gate-silence-still-blocked', mintBlockGate({ blockedUntil: now0 + 60, blockedCode: '233031' }, now0).blocked, true);
+      check('gate-expired', mintBlockGate({ blockedUntil: now0 - 1, blockedCode: '214103' }, now0).blocked, false);
     }
     // 其它 retCode 保持既有分类（非静默 → 凭证通道）
     const dOther = authDeps(() => { throw new Error('x'); }, { mint: () => mintReply('999999', '其他') });
@@ -4183,6 +4214,7 @@ module.exports = {
   MINT_CLOSED_CODES,
   MINT_INACTIVE_CODES,
   MINT_INACTIVE_SILENCE_SEC,
+  mintBlockGate,
   MINT_NETWORK_CODES,
   ORIGIN_HOST,
   DEFAULT_TOKEN_MAX_AGE_MIN,
