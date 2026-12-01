@@ -285,6 +285,21 @@ const MINT_INACTIVE_CODES = new Set(['213245']);
 // 命中 213245 后的静默时长（秒）。取 30 分钟：够短，配合「cron 每天多次」能在用户打开 App 后
 // 的一两个小时内自动恢复；够长，不至于每 10 分钟打一次运营商网关。
 const MINT_INACTIVE_SILENCE_SEC = 1800;
+
+// 网关瞬时故障的重试节奏（与 qwhd 的 ac7c7f5 同构）：共 3 次尝试，失败后等 3s / 8s。
+// 2026-12-02 08:35 实测踩到：现签返回 **HTTP 429**（限流），旧代码归 CREDENTIAL →
+// 推送「mint 模板可能已过期…请重新登录后重跑」并灌进青龙的失效提醒 Bot。
+// 429 只是「打太快了」，模板和凭证都没问题 —— 重试或等下一轮即可。
+const MINT_TRANSIENT_RETRY_SEC = [3, 8];
+// HTTP 状态判据：429 限流 + 5xx 网关错误 + 408 超时，都属于「服务端暂时没空/没给结论」
+function isTransientHttp(status) {
+  const n = Number(status) || 0;
+  return n === 429 || n === 408 || (n >= 500 && n <= 599);
+}
+// 瞬时故障的处置文案：**不得**出现「失效 / 已失效 / 重新登录 / invalid / expired」
+// （logging-and-notify.md 的 Node-RED 分流关键词表）。第一版这类文案就是被分流抓走的。
+const MINT_TRANSIENT_HOWTO = '下一步：无需操作。移动网关暂时限流/抖动（模板与凭证均无问题），'
+  + '本轮已自动重试；cron 每天 08:35 / 20:35 会自动再试，不需要重抓模板。';
 const MINT_CLOSED_CODES = new Set([]);   // 历史保留：当前没有任何码归此类
 const MINT_NETWORK_CODES = new Set(['110001']);  // 运营商网络绑定：必须在手机蜂窝网络下由 App 完成
 // 签到后回读复核的窗口（见文件头「回读复核」段）：6 次尝试 = 1 次首读 + 5 次等待 ≈ 12.5s。
@@ -332,6 +347,7 @@ const KIND = {
   MINT_NETWORK: 'mint_network', // 现签被运营商网络/设备绑定拒（110001）—— 容器出口做不到
   NO_CREDENTIAL: 'no_credential', // 三条来源全都没拿到 token —— 零业务请求
   RISK: 'risk_refused',   // 风控评分拒绝（SCORE_REFUSE）—— 不是凭证问题，冷却后重试
+  MINT_TRANSIENT: 'mint_transient', // 网关瞬时故障（429/5xx/空响应）—— 重试即可，不是模板问题
 };
 
 // 需要脱敏的键（日志与通知都要过一遍）。
@@ -1223,7 +1239,7 @@ async function mintAppTicket(account, cfg, deps = {}) {
   const prevCount = num(ms.count, 0);
 
   const request = deps.request || transport;
-  const res = await request({
+  const attemptOnce = async () => request({
     url: MINT_URL,
     path: MINT_PATH,
     timeoutMs: cfg.timeoutMs,
@@ -1243,13 +1259,43 @@ async function mintAppTicket(account, cfg, deps = {}) {
     body,
   });
 
+  // 瞬时故障重试：判据是「服务端有没有给出明确的 retCode」，不是「有没有拿到 cookie」。
+  // 429（限流）/ 5xx（网关错）/ 0（网络层）/ 302（网关重定向）都算瞬时 —— 重试或等下一轮即可。
+  let res;
   let retCode = '';
   let retDesc = '';
-  try {
-    const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV, String(res.text || '').replace(/[^A-Za-z0-9+/=]/g, '')));
-    retCode = String(j.retCode || '');
-    retDesc = String(j.retDesc || '');
-  } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
+  let setCookie = '';
+  let ticket = '';
+  const maxAttempts = MINT_TRANSIENT_RETRY_SEC.length + 1;
+  for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo += 1) {
+    res = await attemptOnce();
+    retCode = '';
+    retDesc = '';
+    try {
+      const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV, String(res.text || '').replace(/[^A-Za-z0-9+/=]/g, '')));
+      retCode = String(j.retCode || '');
+      retDesc = String(j.retDesc || '');
+    } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
+
+    setCookie = (res.setCookies || []).find((x) => /JSESSIONID=/.test(x)) || '';
+    ticket = buildAppTicket(setCookie);
+    // 拿到会话，或服务端给了明确业务结论 → 跳出，交给下面的分类逻辑
+    if (ticket || retCode) break;
+
+    const st = num(res.httpStatus, 0);
+    // 非瞬时（如 403 被 WAF 拒）：不重试，落到下面按凭证类处理，需要人工确认
+    if (!(isTransientHttp(st) || st === 0 || st === 302)) break;
+
+    if (attemptNo < maxAttempts) {
+      const waitSec = MINT_TRANSIENT_RETRY_SEC[attemptNo - 1];
+      logWarn(`⚠️ 现签瞬时故障（HTTP ${st || '?'}），${waitSec}s 后重试（第 ${attemptNo + 1}/${maxAttempts} 次）`);
+      await sleep(waitSec * 1000);
+    } else {
+      // 重试用尽仍无结论：归瞬时故障（不影响额度、不推失效 Bot、退出码 0）
+      throw new SanriError(KIND.MINT_TRANSIENT,
+        `通信网关暂时不可用（HTTP ${st || '?'}，已重试 ${maxAttempts} 次）`, { retryable: true });
+    }
+  }
 
   if (retCode && retCode !== '000000') {
     const silence = MINT_RISK_SILENCE_SEC[retCode];
@@ -1281,11 +1327,13 @@ async function mintAppTicket(account, cfg, deps = {}) {
       `现签失败 retCode=${retCode}(${retDesc})`);
   }
 
-  const setCookie = (res.setCookies || []).find((x) => /JSESSIONID=/.test(x)) || '';
-  const ticket = buildAppTicket(setCookie);
   if (!ticket) {
+    // 能走到这里只剩两种情况：① 服务端给了 retCode 且上面各分支都没匹配（未知码，已被
+    // 更早的 CREDENTIAL/THROTTLED 分支带走）；② HTTP 非瞬时（如 403 WAF 拒）。
+    // ② 需要人工确认（可能是 IP/设备被判），所以归凭证类并给出面板日志。
+    const st = num(res.httpStatus, 0);
     throw new SanriError(KIND.CREDENTIAL,
-      `现签没拿到 JSESSIONID（HTTP ${num(res.httpStatus, 0)}${retCode ? `, retCode=${retCode}` : ''}）`);
+      `现签被拒且未下发会话（HTTP ${st || '?'}${retCode ? `, retCode=${retCode}` : ''}）`);
   }
   const ticketId = (/(?:^|;\s*)ticketID=([^;]+)/.exec(setCookie) || [])[1] || '?';
   // 只有走到这里才算真的消耗了一次现签额度（见上面 prevLastTs 的注释）
@@ -1921,6 +1969,16 @@ async function runAccount(account, index, cfg, deps = {}) {
     // 处置相同：**未拿到可用凭证**，零业务请求，给出 4 步可执行指引。
     // 它们不是用户的凭证失效：文案不得出现「已失效 / 重新登录」（要么灌进失效 Bot，
     // 要么害用户去重抓一个不可能成功的模板）。
+    // 瞬时故障（429 / 5xx / 空响应，已就地重试过）：**外部依赖问题**，不是凭证/模板问题。
+    // 关键：不能进失效分流（那会叫用户去重抓一个完全正常的模板），也不该让面板每天报红。
+    if (e instanceof SanriError && e.type === KIND.MINT_TRANSIENT) {
+      reporter.kind = 'external';
+      reporter.noCredential = false;   // 不进 problems → 退出码 0
+      logWarn(`${reporter.tag} ⚠️ ${e.message} —— 本轮跳过，不改凭证`);
+      reporter.lines.push(`⚠️ 本轮未签到：${noticeSafe(e.message)}`);
+      reporter.lines.push(`   ${MINT_TRANSIENT_HOWTO}`);
+      return reporter;
+    }
     // 213245：一键登录在运营商侧不活跃 —— **可恢复**，且用户知道就能自己解决。
     // 处置要点（与上面几个码不同）：
     //   · 要通知：用户不知道「打开一次 App」就永远好不了，静默等于永久失败
@@ -2369,12 +2427,18 @@ function buildNotice(reporters, cfg) {
       : '（只读模式 SANRI_DRY_RUN=1：已取到凭证，但未发 task/sign、lottery/lottery，且不落状态文件）');
   }
 
+  // 「外部依赖导致本轮没做」不能算成功，也不能算失败（spec：判据要诚实）。
+  // 2026-12-02 实测：网关 429 时 problems 为空 → 旧判定落到最后的 '✅ 签到完成'，
+  // 结果是「什么都没签却报成功」—— 比报失败更糟（用户会以为签过了）。
+  const externals = visible.filter((r) => r.kind === 'external');
   let verdict;
   if (problems.length && noCred.length === problems.length) verdict = '❌ 未拿到可用凭证';
   else if (problems.length) verdict = `❌ ${problems.length}/${visible.length} 个账号失败`;
+  else if (externals.length === visible.length) verdict = '⚠️ 本轮未完成（外部依赖）';
   else if (wins) verdict = `✅ 签到完成，抽中 ${wins} 项`;
   else if (skipped.length === visible.length) verdict = 'ℹ️ 今日已完成';
   else if (cfg.dryRun) verdict = 'ℹ️ 只读检查完成';
+  else if (externals.length) verdict = '⚠️ 部分账号未完成（外部依赖）';
   else verdict = '✅ 签到完成';
 
   // cron 是每 10 分钟 ⇒ 同一份凭证失效会反复碰到；通知已按「每账号每天一次」节流（throttleNotice），
@@ -4054,6 +4118,31 @@ ${n2.content}`;
       const ms2 = cfg2.state.mint && Object.values(cfg2.state.mint)[0];
       check('mint-inactive-blocked-set', Boolean(ms2 && ms2.blockedUntil > 0), true);
       check('mint-inactive-blocked-code', ms2 && ms2.blockedCode, '213245');
+
+      // ---- 429/5xx 归瞬时故障（2026-12-02 实测踩到 429 被误报成「模板过期」）----
+      check('transient-http-429', isTransientHttp(429), true);
+      check('transient-http-500', isTransientHttp(500), true);
+      check('transient-http-502', isTransientHttp(502), true);
+      check('transient-http-408', isTransientHttp(408), true);
+      check('transient-http-403-not', isTransientHttp(403), false);
+      check('transient-http-200-not', isTransientHttp(200), false);
+      check('transient-retry-plan', MINT_TRANSIENT_RETRY_SEC, [3, 8]);
+      check('transient-kind-exists', KIND.MINT_TRANSIENT, 'mint_transient');
+      // 文案不得命中失效分流（否则又被灌进失效 Bot）
+      check('transient-howto-clean', matchesAlertRouting(MINT_TRANSIENT_HOWTO), false);
+      check('transient-howto-says-no-recapture', MINT_TRANSIENT_HOWTO.includes('不需要重抓模板'), true);
+      check('transient-howto-no-relogin', /重新登录|已失效|失效/.test(MINT_TRANSIENT_HOWTO), false);
+      // 全账号都是外部依赖时，结论**不得**是「签到完成」（假成功），也不能是「失败」
+      {
+        const repT = { tag: '账号1(138****0001)', masked: '138****0001', kind: 'external',
+          lines: ['⚠️ 本轮未签到：通信网关暂时不可用（HTTP 429）'], prizes: [],
+          failed: false, invalid: false, noCredential: false };
+        const nt = buildNotice([repT], cfg);
+        check('transient-verdict-not-success', nt.title.includes('签到完成'), false);
+        check('transient-verdict-external', nt.title.includes('外部依赖'), true);
+        check('transient-verdict-no-alert', matchesAlertRouting(`${nt.title}
+${nt.content}`), false);
+      }
       // 自愈：旧版代码给 213245 写过 2 小时长静默，重登 App 后不该再干等（2026-11-30 实跑踩到）
       const now0 = 1000000;
       check('gate-open', mintBlockGate({ blockedUntil: 0, blockedCode: '' }, now0).blocked, false);
@@ -4221,6 +4310,9 @@ module.exports = {
   MINT_CLOSED_CODES,
   MINT_INACTIVE_CODES,
   MINT_INACTIVE_SILENCE_SEC,
+  isTransientHttp,
+  MINT_TRANSIENT_RETRY_SEC,
+  MINT_TRANSIENT_HOWTO,
   mintBlockGate,
   MINT_NETWORK_CODES,
   ORIGIN_HOST,
