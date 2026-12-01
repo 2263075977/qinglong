@@ -1230,15 +1230,11 @@ async function mintAppTicket(account, cfg, deps = {}) {
     throw new SanriError(KIND.THROTTLED, `今日现签已达上限 ${MINT_MAX_PER_DAY} 次，本轮跳过`);
   }
 
-  const ts = String(Date.now());
-  const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
-  // 明文必须是用户贴进来的那份模板（原样序列化）：xs 签的就是这串
+  // 明文必须是用户贴进来的那份模板（原样序列化）：xs 签的就是这串。
+  // body 与 xs 只依赖明文，**不依赖时间**，可以只算一次。
   const plain = JSON.stringify(tpl);
   const body = aesEncryptB64(MINT_KEY_REQ, MINT_IV, plain);
-  const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
   const xs = md5hex(`${MINT_URL}_${plain}_Leadeon/SecurityOrganization`);
-  const jsid = crypto.randomUUID();
-  const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
 
   // ⚠️ 先不动 ms.lastTs / ms.count：只有**真正拿到 ticket** 才算消耗一次现签额度。
   // 2026-11-28 实测踩过：旧实现在发请求**之前**就落盘 lastTs+count，于是
@@ -1249,25 +1245,36 @@ async function mintAppTicket(account, cfg, deps = {}) {
 
   const request = deps.request || transport;
   const wait = deps.sleep || sleep;   // 可注入：自检里换成 no-op，避免真的等 3s+8s
-  const attemptOnce = async () => request({
-    url: MINT_URL,
-    path: MINT_PATH,
-    timeoutMs: cfg.timeoutMs,
-    secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
-    headers: {
-      'content-type': 'application/Json',
-      'x-qen': '14',
-      xs,
-      'x-sign': xSign,
-      'x-nonce': nonce,
-      'x-time': ts,
-      'x-token': xToken,
-      'user-agent': MINT_UA,
-      'content-length': Buffer.byteLength(body),
-      cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
-    },
-    body,
-  });
+  // ⚠️ 签名必须**每次尝试重新生成**：ts / nonce / jsid / x-token / x-sign 都参与签名，
+  //    复用同一套会让服务端判定为重放攻击。
+  //    2026-12-01 实测踩到：第 1 次 502 → 重试时沿用同一套签名 →
+  //    retCode=950501「检测到重放攻击」—— 重试反而把自己打成攻击者。
+  const attemptOnce = async () => {
+    const ts = String(Date.now());
+    const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
+    const jsid = crypto.randomUUID();
+    const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
+    const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
+    return request({
+      url: MINT_URL,
+      path: MINT_PATH,
+      timeoutMs: cfg.timeoutMs,
+      secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
+      headers: {
+        'content-type': 'application/Json',
+        'x-qen': '14',
+        xs,
+        'x-sign': xSign,
+        'x-nonce': nonce,
+        'x-time': ts,
+        'x-token': xToken,
+        'user-agent': MINT_UA,
+        'content-length': Buffer.byteLength(body),
+        cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
+      },
+      body,
+    });
+  };
 
   // 瞬时故障重试：判据是「服务端有没有给出明确的 retCode」，不是「有没有拿到 cookie」。
   // 429（限流）/ 5xx（网关错）/ 0（网络层）/ 302（网关重定向）都算瞬时 —— 重试或等下一轮即可。
@@ -1308,8 +1315,12 @@ async function mintAppTicket(account, cfg, deps = {}) {
     if (ticket || retCode) break;
 
     const st = num(res.httpStatus, 0);
-    // 非瞬时（如 403 被 WAF 拒）：不重试，落到下面按凭证类处理，需要人工确认
-    if (!(isTransientHttp(st) || st === 0 || st === 302)) break;
+    // 判据用「排除法」而不是「穷举法」：只要不是**明确的客户端拒绝**，就按瞬时重试。
+    // 理由：网关的花样比想象多 —— 429/5xx/ECONNRESET 都见过，还有「HTTP 200 但 body 是空的」
+    // （网关把请求吞了）。穷举法漏掉一种就会退化回「误报模板过期」。
+    // 明确的客户端拒绝 = 4xx（除 429 限流 / 408 超时），例如 403 被 WAF 拒 —— 重试无意义。
+    const clientReject = st >= 400 && st < 500 && st !== 429 && st !== 408;
+    if (clientReject) break;
 
     if (attemptNo < maxAttempts) {
       const waitSec = MINT_TRANSIENT_RETRY_SEC[attemptNo - 1];
@@ -4178,7 +4189,48 @@ ${n2.content}`;
           // 否则输出只剩一句「selfcheck 自身异常」，看不出是哪条防护坏了。
           netThrow = (e && e.message) || String(e);
         }
-        check('net-retry-no-throw', netThrow, '');
+        // 重试必须换签名（2026-12-01 实测：复用同一套 ts/nonce/x-sign → 950501 重放攻击）
+      {
+        const seen = [];
+        let calls2 = 0;
+        const dSig = authDeps(() => { throw new Error('不该发业务请求'); }, {
+          mint: (req) => {
+            calls2 += 1;
+            const h = (req && req.headers) || {};
+            seen.push({
+              ts: h['x-time'], nonce: h['x-nonce'], sign: h['x-sign'],
+              token: h['x-token'], cookie: h.cookie,
+            });
+            return { httpStatus: 502, text: '', json: null, setCookies: [] };
+          },
+          sleep: async () => {},
+        });
+        await runAccount(fakeAccount(48), 0, makeTestCfg(), dSig);
+        check('sig-retry-attempts', calls2, MINT_TRANSIENT_RETRY_SEC.length + 1);
+        // 每个签名字段都必须**各自**不同 —— 只比较拼接串会放过「x-sign 固定」这种回归
+        // （x-time/x-nonce 变了，拼接串照样不同，但服务端只看 x-sign+nonce 就会判重放）。
+        // x-time 是毫秒级时间戳，连跑两次可能撞同一毫秒 —— 不要求它唯一（服务端防重放看 nonce）。
+        // 其余四个必须各自唯一：它们由 nonce/jsid 派生，撞了就是没重新生成签名。
+        for (const f of ['nonce', 'sign', 'token', 'cookie']) {
+          check(`sig-retry-${f}-unique`, [...new Set(seen.map((x) => x[f]))].length, seen.length);
+        }
+        check('sig-retry-all-present', seen.every((x) => x.ts && x.nonce && x.sign && x.token && x.cookie), true);
+      }
+      // HTTP 200 但 body 空（网关把请求吞了）：也必须重试。
+      // 这是「排除法 vs 穷举法」的分歧点 —— 穷举法只认 429/5xx/0/302，会把 200 空响应当成
+      // 明确结论 → 归 CREDENTIAL → 又变成「误报模板过期」。
+      {
+        let calls3 = 0;
+        const d200 = authDeps(() => { throw new Error('不该发业务请求'); }, {
+          mint: () => { calls3 += 1; return { httpStatus: 200, text: '', json: null, setCookies: [] }; },
+          sleep: async () => {},
+        });
+        const rep200 = await runAccount(fakeAccount(49), 0, makeTestCfg(), d200);
+        check('empty200-retried', calls3, MINT_TRANSIENT_RETRY_SEC.length + 1);
+        check('empty200-kind', rep200.kind, 'external');
+        check('empty200-not-invalid', rep200.invalid, false);
+      }
+      check('net-retry-no-throw', netThrow, '');
         check('net-retry-attempts', mintCalls, MINT_TRANSIENT_RETRY_SEC.length + 1);
         check('net-retry-kind', repNet && repNet.kind, 'external');
         check('net-retry-not-failed', repNet && repNet.failed, false);
