@@ -97,6 +97,12 @@ const MINT_EXTERNAL_HINT = {
 };
 const MINT_EXTERNAL_HOWTO = '下一步: 在手机「中国移动」App 里正常打开一次并完成账号登录，'
   + '通道恢复后下一轮会自动签到（模板无需重抓）';
+// 瞬时故障（网关 5xx / 空响应）：既不是凭证问题也不是模板问题，重试即可恢复。
+// 2026-12-01 实测：08:30 现签拿到 HTTP 502 → 旧代码归 credential → 推「blob 已失效，重新登录」
+// 灌进失效 Bot，而 09:04 同一模板立刻签到成功。所以它必须自愈重试，且文案不得含失效关键词。
+const MINT_TRANSIENT_RETRY_SEC = [3, 8]; // 失败后重试间隔：共 3 次尝试
+const MINT_TRANSIENT_HOWTO = '下一步: 无需操作，通信网关瞬时故障，下一轮（每天 08:30 / 20:30）会自动重试（模板无需重抓）';
+const MINT_THROTTLE_HOWTO = '下一步: 无需操作，本轮按限频跳过，下一轮会自动重试（模板无需重抓）';
 
 // 下游 Node-RED 分流关键词（与 .trellis/spec/qinglong/logging-and-notify.md 一致）
 const ALERT_KEYWORDS = '已失效,无效用户,失效,cookie失效,ck失效,登录失效,账号失效,账号过期,重新登录,发生异常,invalid,expired';
@@ -388,78 +394,99 @@ async function mintAppSession(account, cfg, state) {
   const now = Math.floor(Date.now() / 1000);
   const gate = mintBlockGate(ms, now);
   if (gate.blocked) {
-    throw new QwhdError('credential', `现签被风控静默中（${ms.blockedCode}，剩余 ${Math.ceil((ms.blockedUntil - now) / 60)} 分钟）`);
+    throw new QwhdError('mint_throttle', `现签静默中（${ms.blockedCode}，剩余 ${Math.ceil((ms.blockedUntil - now) / 60)} 分钟）`);
   }
   if (gate.cleared) {
     log(`状态文件里有一条旧版写入的静默记录（code=${gate.clearedCode}），该码已不再静默，已自动清除`);
   }
   if (now - ms.lastTs < MINT_MIN_INTERVAL_SEC) {
-    throw new QwhdError('credential', `距上次现签不足 ${MINT_MIN_INTERVAL_SEC / 60} 分钟，本轮跳过`);
+    throw new QwhdError('mint_throttle', `距上次现签不足 ${MINT_MIN_INTERVAL_SEC / 60} 分钟，本轮跳过`);
   }
   if (ms.count >= MINT_MAX_PER_DAY) {
-    throw new QwhdError('credential', `今日现签已达上限 ${MINT_MAX_PER_DAY} 次`);
+    throw new QwhdError('mint_throttle', `今日现签已达上限 ${MINT_MAX_PER_DAY} 次`);
   }
 
-  const ts = String(Date.now());
-  const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
-  const plain = JSON.stringify(tpl);
-  const body = aesEncryptB64(MINT_KEY_REQ, MINT_IV, plain);
-  const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
-  const xs = md5hex(`${MINT_URL}_${plain}_Leadeon/SecurityOrganization`);
-  const jsid = crypto.randomUUID();
-  const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
+  const prevLastTs = ms.lastTs;
+  const prevCount = ms.count;
+  ms.count += 1; // 整轮只计一次（重试不额外消耗当天配额）
+  let lastFail = '';
+  let token = null;
 
-  ms.lastTs = now;
-  ms.count += 1;
-
-  const res = await httpsPostJson(MINT_URL, {
-    timeoutMs: cfg.timeoutMs,
-    headers: {
-      'content-type': 'application/Json',
-      'x-qen': '14',
-      xs,
-      'x-sign': xSign,
-      'x-nonce': nonce,
-      'x-time': ts,
-      'x-token': xToken,
-      'user-agent': MINT_UA,
-      'content-length': Buffer.byteLength(body),
-      cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
-    },
-    body,
-  });
-
-  let retCode = '';
-  let retDesc = '';
-  try {
-    const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV, res.text.replace(/[^A-Za-z0-9+/=]/g, '')));
-    retCode = String(j.retCode || '');
-    retDesc = String(j.retDesc || '');
-  } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
-
-  if (retCode && retCode !== '000000') {
-    const silence = MINT_RISK_SILENCE_SEC[retCode];
-    if (silence) {
-      ms.blockedUntil = now + silence;
-      ms.blockedCode = retCode;
+  for (let attempt = 0; attempt <= MINT_TRANSIENT_RETRY_SEC.length; attempt += 1) {
+    if (attempt > 0) {
+      const waitSec = MINT_TRANSIENT_RETRY_SEC[attempt - 1];
+      logWarn(`⚠️ 现签瞬时故障（${lastFail}），${waitSec}s 后重试（第 ${attempt + 1}/${MINT_TRANSIENT_RETRY_SEC.length + 1} 次）`);
+      await sleep(waitSec * 1000);
     }
-    if (MINT_CLOSED_CODES.has(retCode)) {
-      throw new QwhdError('mint_closed', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+
+    const ts = String(Date.now());
+    const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
+    const plain = JSON.stringify(tpl);
+    const body = aesEncryptB64(MINT_KEY_REQ, MINT_IV, plain);
+    const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
+    const xs = md5hex(`${MINT_URL}_${plain}_Leadeon/SecurityOrganization`);
+    const jsid = crypto.randomUUID();
+    const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
+
+    ms.lastTs = now;
+
+    const res = await httpsPostJson(MINT_URL, {
+      timeoutMs: cfg.timeoutMs,
+      headers: {
+        'content-type': 'application/Json',
+        'x-qen': '14',
+        xs,
+        'x-sign': xSign,
+        'x-nonce': nonce,
+        'x-time': ts,
+        'x-token': xToken,
+        'user-agent': MINT_UA,
+        'content-length': Buffer.byteLength(body),
+        cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
+      },
+      body,
+    });
+
+    let retCode = '';
+    let retDesc = '';
+    try {
+      const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV, res.text.replace(/[^A-Za-z0-9+/=]/g, '')));
+      retCode = String(j.retCode || '');
+      retDesc = String(j.retDesc || '');
+    } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
+
+    if (retCode && retCode !== '000000') {
+      // 明确的服务端拒绝码：分类是确定的，不重试
+      const silence = MINT_RISK_SILENCE_SEC[retCode];
+      if (silence) {
+        ms.blockedUntil = now + silence;
+        ms.blockedCode = retCode;
+      }
+      if (MINT_CLOSED_CODES.has(retCode)) {
+        throw new QwhdError('mint_closed', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+      }
+      if (MINT_NETWORK_CODES.has(retCode)) {
+        throw new QwhdError('mint_network', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+      }
+      throw new QwhdError('credential', `现签失败 retCode=${retCode}(${retDesc})`);
     }
-    if (MINT_NETWORK_CODES.has(retCode)) {
-      throw new QwhdError('mint_network', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+
+    const setCookie = (res.setCookies || []).find((x) => /JSESSIONID=/.test(x)) || '';
+    token = buildAppToken(setCookie);
+    if (token) {
+      const ticket = (/(?:^|;\s*)ticketID=([^;]+)/.exec(setCookie) || [])[1] || '?';
+      log(`✅ 现签网关会话成功（ticketID=${ticket}，今日第 ${ms.count} 次）`);
+      return token;
     }
-    throw new QwhdError('credential', `现签失败 retCode=${retCode}(${retDesc})`);
+
+    // 没有可用会话又没给明确拒绝码 —— 只可能是网关/网络抖动，重试
+    lastFail = `HTTP ${res.status}${retCode ? `, retCode=${retCode}` : ''}`;
   }
 
-  const setCookie = (res.setCookies || []).find((x) => /JSESSIONID=/.test(x)) || '';
-  const token = buildAppToken(setCookie);
-  if (!token) {
-    throw new QwhdError('credential', `现签没拿到 JSESSIONID（HTTP ${res.status}${retCode ? `, retCode=${retCode}` : ''}）`);
-  }
-  const ticket = (/(?:^|;\s*)ticketID=([^;]+)/.exec(setCookie) || [])[1] || '?';
-  log(`✅ 现签网关会话成功（ticketID=${ticket}，今日第 ${ms.count} 次）`);
-  return token;
+  // 全部尝试都没成功：回滚限频计数（这不是账号问题，不该耗尽当天次数）
+  ms.count = prevCount;
+  ms.lastTs = prevLastTs;
+  throw new QwhdError('mint_transient', `通信网关暂时不可用（${lastFail}）`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -719,12 +746,15 @@ async function runAccount(account, index, cfg) {
     }
     cfg.sessionToken = await mintSessionToken(account, cfg, appToken);
   } catch (e) {
-    if (e instanceof QwhdError && (e.type === 'mint_closed' || e.type === 'mint_network')) {
-      // 外部依赖问题：不是账号/模板的问题，别让用户去重抓
+    if (e instanceof QwhdError
+      && (e.type === 'mint_closed' || e.type === 'mint_network'
+        || e.type === 'mint_transient' || e.type === 'mint_throttle')) {
+      // 外部依赖/瞬时故障：不是账号/模板的问题，别让用户去重抓
       logWarn(`${tag} ⚠️ 未签到: ${e.message}`);
       reporter.external.push(noticeSafe(e.message));
       reporter.lines.push(`⚠️ 未签到: ${noticeSafe(e.message)}`);
-      reporter.lines.push(`   ${MINT_EXTERNAL_HOWTO}`);
+      reporter.lines.push(`   ${e.type === 'mint_transient' ? MINT_TRANSIENT_HOWTO
+        : e.type === 'mint_throttle' ? MINT_THROTTLE_HOWTO : MINT_EXTERNAL_HOWTO}`);
       return reporter;
     }
     if (e instanceof QwhdError && e.type === 'credential') {
@@ -1098,6 +1128,28 @@ function selfcheck() {
   check('ext-not-invalid', x1.alert.length, 0);
   check('ext-not-error', x1.errors.length, 0);
   check('ext-not-signed', stExt.signed['1'], undefined);
+
+  // 8.3b) 瞬时故障（网关 5xx）：重试后仍失败也**不得**进失效分流
+  check('mint-transient-retries', MINT_TRANSIENT_RETRY_SEC.length, 2);
+  const transientMsg = '通信网关暂时不可用（HTTP 502）';
+  const trRep = [{
+    tag: '账号1(yx=1)', yx: '1', ok: false,
+    lines: [`⚠️ 未签到: ${transientMsg}`, `   ${MINT_TRANSIENT_HOWTO}`],
+    errors: [], invalid: [], external: [transientMsg], warnings: [],
+  }];
+  const trSum = renderSummary(trRep);
+  check('transient-no-alert-routing', matchesAlertRouting(`${TASK_TITLE} 未完成
+${trSum.content}`), false);
+  check('transient-howto-clean', matchesAlertRouting(MINT_TRANSIENT_HOWTO), false);
+  check('throttle-howto-clean', matchesAlertRouting(MINT_THROTTLE_HOWTO), false);
+  check('transient-not-invalid', trSum.content.includes('重新抓取'), false);
+  check('transient-head-external', trSum.content.includes('外部依赖'), true);
+  const stTr = { date: ymdShanghai(), signed: {}, notified: {}, notifiedErr: {}, notifiedExt: {} };
+  const t1 = applyResults(stTr, [{ yx: '1' }], [trRep[0]]);
+  check('transient-counted-external', t1.external.length, 1);
+  check('transient-not-alert', t1.alert.length, 0);
+  check('transient-not-errors', t1.errors.length, 0);
+  check('transient-not-signed', stTr.signed['1'], undefined);
 
   // 8.4) 静默闸门：真风控码仍拦；旧版误写的 213245 自愈清除
   const now0 = 1000000;
