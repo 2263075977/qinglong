@@ -296,6 +296,15 @@ function isTransientHttp(status) {
   const n = Number(status) || 0;
   return n === 429 || n === 408 || (n >= 500 && n <= 599);
 }
+// 传输层瞬时错误（socket 级）：这些**抛异常**而不是返回 HTTP 状态码，
+// 所以必须在重试循环里 try/catch，否则会绕过 isTransientHttp 的判断。
+// 2026-12-01 实测：现签直接 ECONNRESET（网关掐连接），被归成 network → exit 1 报失败。
+const TRANSIENT_NET_RE = /ECONNRESET|ETIMEDOUT|EPIPE|ECONNREFUSED|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|socket hang up|timeout/i;
+function isTransientNetError(err) {
+  const text = `${(err && err.code) || ''} ${(err && err.message) || ''}`;
+  return TRANSIENT_NET_RE.test(text);
+}
+
 // 瞬时故障的处置文案：**不得**出现「失效 / 已失效 / 重新登录 / invalid / expired」
 // （logging-and-notify.md 的 Node-RED 分流关键词表）。第一版这类文案就是被分流抓走的。
 const MINT_TRANSIENT_HOWTO = '下一步：无需操作。移动网关暂时限流/抖动（模板与凭证均无问题），'
@@ -1239,6 +1248,7 @@ async function mintAppTicket(account, cfg, deps = {}) {
   const prevCount = num(ms.count, 0);
 
   const request = deps.request || transport;
+  const wait = deps.sleep || sleep;   // 可注入：自检里换成 no-op，避免真的等 3s+8s
   const attemptOnce = async () => request({
     url: MINT_URL,
     path: MINT_PATH,
@@ -1268,7 +1278,22 @@ async function mintAppTicket(account, cfg, deps = {}) {
   let ticket = '';
   const maxAttempts = MINT_TRANSIENT_RETRY_SEC.length + 1;
   for (let attemptNo = 1; attemptNo <= maxAttempts; attemptNo += 1) {
-    res = await attemptOnce();
+    try {
+      res = await attemptOnce();
+    } catch (e) {
+      // 传输层异常（ECONNRESET 等）：同一类瞬时故障，重试后仍失败就归 MINT_TRANSIENT，
+      // **不能**落到 NETWORK —— 否则面板报红、通知说「网络恢复后重跑」，用户还得自己盯着。
+      if (!isTransientNetError(e)) throw e;
+      const msg = (e && e.message) || String(e);
+      if (attemptNo < maxAttempts) {
+        const waitSec = MINT_TRANSIENT_RETRY_SEC[attemptNo - 1];
+        logWarn(`⚠️ 现签连接失败（${msg}），${waitSec}s 后重试（第 ${attemptNo + 1}/${maxAttempts} 次）`);
+        await wait(waitSec * 1000);
+        continue;
+      }
+      throw new SanriError(KIND.MINT_TRANSIENT,
+        `通信网关连接失败（${msg}，已重试 ${maxAttempts} 次）`, { retryable: true });
+    }
     retCode = '';
     retDesc = '';
     try {
@@ -1289,7 +1314,7 @@ async function mintAppTicket(account, cfg, deps = {}) {
     if (attemptNo < maxAttempts) {
       const waitSec = MINT_TRANSIENT_RETRY_SEC[attemptNo - 1];
       logWarn(`⚠️ 现签瞬时故障（HTTP ${st || '?'}），${waitSec}s 后重试（第 ${attemptNo + 1}/${maxAttempts} 次）`);
-      await sleep(waitSec * 1000);
+      await wait(waitSec * 1000);
     } else {
       // 重试用尽仍无结论：归瞬时故障（不影响额度、不推失效 Bot、退出码 0）
       throw new SanriError(KIND.MINT_TRANSIENT,
@@ -4131,6 +4156,38 @@ ${n2.content}`;
       // 文案不得命中失效分流（否则又被灌进失效 Bot）
       check('transient-howto-clean', matchesAlertRouting(MINT_TRANSIENT_HOWTO), false);
       check('transient-howto-says-no-recapture', MINT_TRANSIENT_HOWTO.includes('不需要重抓模板'), true);
+      // 传输层瞬时错误（2026-12-01 实测 ECONNRESET 绕过重试循环）
+      // 循环级断言：注入「恒抛 ECONNRESET」的 mint + no-op sleep，断言真的重试 3 次并归 external
+      {
+        let mintCalls = 0;
+        let repNet = null;
+        let netThrow = '';
+        try {
+          const dNet = authDeps(() => { throw new Error('不该发业务请求'); }, {
+            mint: () => {
+              mintCalls += 1;
+              const e = new Error('请求失败: ECONNRESET');
+              e.code = 'ECONNRESET';
+              throw e;
+            },
+            sleep: async () => {},
+          });
+          repNet = await runAccount(fakeAccount(47), 0, makeTestCfg(), dNet);
+        } catch (e) {
+          // 回归时（比如去掉了传输层重试）异常会直接冒到这里 —— 转成 FAIL 而不是让自检崩掉，
+          // 否则输出只剩一句「selfcheck 自身异常」，看不出是哪条防护坏了。
+          netThrow = (e && e.message) || String(e);
+        }
+        check('net-retry-no-throw', netThrow, '');
+        check('net-retry-attempts', mintCalls, MINT_TRANSIENT_RETRY_SEC.length + 1);
+        check('net-retry-kind', repNet && repNet.kind, 'external');
+        check('net-retry-not-failed', repNet && repNet.failed, false);
+        check('net-retry-not-invalid', repNet && repNet.invalid, false);
+      }
+      check('net-transient-econnreset', isTransientNetError(Object.assign(new Error('x'), { code: 'ECONNRESET' })), true);
+      check('net-transient-timeout', isTransientNetError(new Error('socket hang up')), true);
+      check('net-transient-etimedout', isTransientNetError(new Error('请求失败: ETIMEDOUT')), true);
+      check('net-permanent-not', isTransientNetError(new Error('证书校验失败 CERT_HAS_EXPIRED')), false);
       check('transient-howto-no-relogin', /重新登录|已失效|失效/.test(MINT_TRANSIENT_HOWTO), false);
       // 全账号都是外部依赖时，结论**不得**是「签到完成」（假成功），也不能是「失败」
       {
@@ -4311,6 +4368,7 @@ module.exports = {
   MINT_INACTIVE_CODES,
   MINT_INACTIVE_SILENCE_SEC,
   isTransientHttp,
+  isTransientNetError,
   MINT_TRANSIENT_RETRY_SEC,
   MINT_TRANSIENT_HOWTO,
   mintBlockGate,
