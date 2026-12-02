@@ -124,10 +124,24 @@ const RD_STATUS = {
 const CODE_OK = '0';
 const CODE_ALREADY_JOINED = '160003'; // 已参与过秒杀活动
 
+// 网关限流 / 瞬时故障（**不是失败**，是整点抢券的常态）
+// 2026-12-02 08:00 实测：cron 准点触发，`queryDrawPrizeInfo` 直接回
+//   {"code":"GWT_LIMITED","msg":"[FL]当前活动太火爆了，请稍后重试吧~"}
+// 这时请求**根本没到业务层**（拿不到 rdStatus），但属可重试，绝不能在第一次就放弃。
+const CODE_TRANSIENT = new Set(['GWT_LIMITED', 'GWT_BUSY', 'GWT_TIMEOUT', 'GWT_SYSTEM_BUSY']);
+function isTransientCode(code) {
+  const c = String(code || '').trim().toUpperCase();
+  if (!c) return false;
+  return CODE_TRANSIENT.has(c) || c.startsWith('GWT_');  // GWT_* = 网关层，未进业务
+}
+
 // 需要脱敏的键（日志与通知都要过一遍）
 const SECRET_KEYS = ['jwtToken', 'token', 'cookie', 'authorization', SESSION_COOKIE.toLowerCase()];
 // 凭证类文案关键词：下游 Node-RED 按这些词分流「需要人工重抓」
-const ALERT_KEYWORDS = '已失效,重新登录,登录失效,token 失效';
+// 凭证/告警类关键词：与 Node-RED 侧「双 TG Bot 分流」的关键词表**逐字一致**（表在 Node-RED，不在本仓库）。
+// 一定要同步：本文件用它做两件事 —— ① 服务端外部文本进通知前的收口 ② --selfcheck 断言分流结果。
+// 2026-12-02 踩过：这里曾是精简版（缺 `发生异常`），导致自检把「失败没进告警」当成正常放过。
+const ALERT_KEYWORDS = '已失效,无效用户,失效,cookie失效,ck失效,登录失效,账号失效,账号过期,重新登录,发生异常,invalid,expired';
 const NOTICE_PLACEHOLDER = '⚠️ 已省略一段疑似凭证类文本（原文见面板日志）';
 
 class CzrhdError extends Error {
@@ -607,10 +621,23 @@ function pickPrize(data) {
   return null;
 }
 
-async function drawOnce(account, cfg, ctx) {
-  const before = await apiPost(account, cfg, ctx, 'queryDrawPrizeInfo');
+async function drawOnce(account, cfg, ctx, post = apiPost) {
+  const before = await post(account, cfg, ctx, 'queryDrawPrizeInfo');
   if (before.code !== CODE_OK) {
-    return { kind: 'error', status: before.code, detail: `queryDrawPrizeInfo code=${str(before.code, '空')} ${str(before.msg)}` };
+    // 网关限流：请求没进业务层，rdStatus 未知 → 整段重试（8:00 撞门是常态）
+    if (isTransientCode(before.code)) {
+      return {
+        kind: 'throttled',
+        status: before.code,
+        detail: `网关限流（code=${str(before.code)}），请求未进业务层`,
+        retryable: true,
+      };
+    }
+    return {
+      kind: 'error',
+      status: before.code,
+      detail: `queryDrawPrizeInfo code=${str(before.code, '空')} ${noticeSafe(str(before.msg))}`,
+    };
   }
   const rdStatus = num(before.data && before.data.rdStatus, -1);
   const label = RD_STATUS[rdStatus] || `未知状态 ${rdStatus}`;
@@ -625,7 +652,7 @@ async function drawOnce(account, cfg, ctx) {
     if (!cfg.write) {
       return { kind: 'readonly', status: rdStatus, detail: `只读模式：状态=${label}，未发 drawPrize` };
     }
-    const res = await apiPost(account, cfg, ctx, 'drawPrize', {});
+    const res = await post(account, cfg, ctx, 'drawPrize', {});
     log(`drawPrize → code=${str(res.code, '空')} msg=${str(res.msg)}`);
 
     if (res.code === CODE_OK) {
@@ -641,12 +668,15 @@ async function drawOnce(account, cfg, ctx) {
       };
     }
     // 没到点之类：状态是 1/7 说明还在抢券窗口内，值得短间隔重试（分批放券/开闸误差）；
-    // 其余码直接报出来
+    // 网关限流同理（整点撞门，业务层根本没收到）
+    const transient = isTransientCode(res.code);
     return {
-      kind: 'error',
+      kind: transient ? 'throttled' : 'error',
       status: res.code,
-      detail: `drawPrize code=${str(res.code, '空')} ${noticeSafe(str(res.msg))}`,
-      retryable: rdStatus === 1 || rdStatus === 7,
+      detail: transient
+        ? `网关限流（code=${str(res.code)}），请求未进业务层`
+        : `drawPrize code=${str(res.code, '空')} ${noticeSafe(str(res.msg))}`,
+      retryable: transient || rdStatus === 1 || rdStatus === 7,
     };
   }
 
@@ -806,22 +836,33 @@ async function runAccount(account, index, cfg) {
   }
 
   let result = null;
+  let attempts = 0;
   for (let attempt = 0; attempt <= cfg.retry; attempt += 1) {
+    attempts = attempt + 1;
     result = await drawOnce(account, { ...cfg, write }, ctx);
     if (!result.retryable || attempt === cfg.retry) break;
-    log(`第 ${attempt + 1} 次未成（${result.detail}），${Math.round(cfg.retryMs / 1000)}s 后重试`);
-    await sleep(cfg.retryMs);
+    // 抖动：8:00 所有实例在同一毫秒撞门，固定间隔会一直踩在同一波限流上
+    const wait = cfg.retryMs + Math.floor(Math.random() * 1000);
+    log(`第 ${attempts} 次未成（${result.detail}），${(wait / 1000).toFixed(1)}s 后重试`);
+    await sleep(wait);
+  }
+  // 重试耗尽仍被限流：本次确实没抢到。不是凭证问题，但确实是失败 → 必须进告警
+  if (result.kind === 'throttled' && attempts > 0) {
+    result = {
+      ...result,
+      detail: `连续 ${attempts} 次被网关限流（code=${str(result.status)}），本次未抢到`,
+    };
   }
 
   reporter.kind = result.kind;
-  const mark = { won: '✅', already: 'ℹ️', nochance: 'ℹ️', closed: 'ℹ️', readonly: 'ℹ️', error: '❌' }[result.kind] || '·';
+  const mark = { won: '✅', already: 'ℹ️', nochance: 'ℹ️', closed: 'ℹ️', readonly: 'ℹ️', error: '❌', throttled: '❌' }[result.kind] || '·';
   // detail 里可能夹着服务端下发的奖品名/门槛文案 → 进通知前收口
   reporter.lines.push(`${mark} ${noticeSafe(result.detail)}`);
 
   if (result.kind === 'won' || result.kind === 'already') {
     reporter.prizes = await collectUnusedPrizes(account, cfg, ctx);
   }
-  if (result.kind === 'error') reporter.failed = true;
+  if (result.kind === 'error' || result.kind === 'throttled') reporter.failed = true;
 
   // 状态文件：只记「今天出过券」，供人工复盘；不承担幂等判定（幂等靠服务端 rdStatus/160003）
   cfg.state[account.yx] = {
@@ -855,6 +896,16 @@ function buildNotice(reporters, cfg) {
       lines.push('  👉 请到「中国移动」App 用券充值（本脚本不下单）');
     }
     lines.push('');
+  }
+
+  // 下游 Node-RED 分流只看「标题+正文」里的关键词（表在 Node-RED 侧，不在本仓库）：
+  //   命中 → 失效提醒 Bot（且不再发普通 Bot）；未命中 → 普通 Bot（= 用户说的「正常通知」）
+  // 所以**真失败必须在正文里留一个告警关键词**，否则会静默混进普通通知。
+  // 非凭证类失败沿用仓库既有约定：以 `❌ 发生异常:` 开头（与 qwhd / qd7 一致）。
+  const failed = reporters.filter((r) => r.failed || r.invalid);
+  if (failed.length) {
+    const why = failed.every((r) => r.invalid) ? '换票凭证失效' : '本次未完成';
+    lines.push(`❌ 发生异常:${why}（${failed.length} 个账号，详见上方明细）`);
   }
 
   // verdict 最后定稿：标题与正文必须一致，不能「标题成功、正文说已失效」
@@ -919,11 +970,118 @@ async function main() {
   if (reporters.some((r) => r.failed || r.invalid)) process.exitCode = 1;
 }
 
-main().catch(async (e) => {
-  logErr(`❌ 发生异常: ${e && e.message ? e.message : e}`);
+/* ------------------------------------------------------------------ */
+/* 离线自检（node zgyd/czrhd.js --selfcheck）—— 不联网、不发写请求        */
+/* ------------------------------------------------------------------ */
+
+function check(name, actual, expected) {
+  const ok = JSON.stringify(actual) === JSON.stringify(expected);
+  if (!ok) {
+    console.error(`FAIL  ${name}: got ${JSON.stringify(actual)}, want ${JSON.stringify(expected)}`);
+    process.exitCode = 1;
+  } else {
+    console.log(`PASS  ${name}`);
+  }
+  return ok;
+}
+
+// 造一个只会按脚本返回业务码/数据的假 post
+function fakePost(script) {
+  const calls = [];
+  const fn = async (account, cfg, ctx, apiPath, body) => {
+    calls.push(apiPath);
+    const r = script[apiPath];
+    if (typeof r === 'function') return r(calls.length, body);
+    if (r) return r;
+    return { code: '0', data: {} };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+async function selfcheck() {
+  console.log('czrhd 离线自检');
+  const account = { yx: '9000355298' };
+  const cfg = { write: true, retry: 2, retryMs: 1 };
+
+  // 1) 限流码识别
+  check('isTransientCode(GWT_LIMITED)', isTransientCode('GWT_LIMITED'), true);
+  check('isTransientCode(gwt_limited 小写)', isTransientCode('gwt_limited'), true);
+  check('isTransientCode(160003) 不算瞬时', isTransientCode('160003'), false);
+  check('isTransientCode(空)', isTransientCode(''), false);
+
+  // 2) 查状态被限流 → 必须可重试（核心回归：2026-12-02 08:00 就死在这一步）
+  let p = fakePost({ queryDrawPrizeInfo: { code: 'GWT_LIMITED', msg: '[FL]当前活动太火爆了，请稍后重试吧~' } });
+  let r = await drawOnce(account, cfg, {}, p);
+  check('查状态被限流 → kind', r.kind, 'throttled');
+  check('查状态被限流 → retryable', r.retryable, true);
+  check('查状态被限流 → 不冒充失败文案', /未抢到|限流/.test(r.detail), true);
+
+  // 3) 抢券时被限流 → 也可重试
+  p = fakePost({
+    queryDrawPrizeInfo: { code: '0', data: { rdStatus: 1 } },
+    drawPrize: { code: 'GWT_LIMITED', msg: '活动太火爆' },
+  });
+  r = await drawOnce(account, cfg, {}, p);
+  check('抢券被限流 → kind', r.kind, 'throttled');
+  check('抢券被限流 → retryable', r.retryable, true);
+
+  // 4) 正常抢到 / 已参与 仍走原逻辑
+  p = fakePost({
+    queryDrawPrizeInfo: { code: '0', data: { rdStatus: 1 } },
+    drawPrize: { code: '0', data: { getPrize: { name: '7元充值立减券', shortName: '7元', subTitle: '满50元及以上可用', expire: 5 } } },
+  });
+  r = await drawOnce(account, cfg, {}, p);
+  check('抢到券 → kind', r.kind, 'won');
+  check('抢到券 → 描述带门槛', /满50元/.test(r.detail), true);
+
+  p = fakePost({ queryDrawPrizeInfo: { code: '0', data: { rdStatus: 4, getPrize: { name: '券', shortName: '7元' } } }, drawPrize: { code: '160003' } });
+  r = await drawOnce(account, cfg, {}, p);
+  check('已参与 → kind', r.kind, 'already');
+
+  // 5) 分流：真失败必须命中告警关键词（否则混进「正常通知」，2026-12-02 就是这样漏的）
+  const mk = (kind, failed) => ({
+    tag: '账号1(yx=1)', yx: '1', kind, failed,
+    lines: [kind === 'throttled' ? '❌ 连续 21 次被网关限流（code=GWT_LIMITED），本次未抢到' : '✅ 抢到'],
+    prizes: [],
+  });
+  const nFail = buildNotice([mk('throttled', true)], cfg);
+  check('限流失败 → 命中告警分流', matchesAlertRouting(nFail.title + nFail.content), true);
+  check('限流失败 → 标题不写成功', /✅/.test(nFail.title), false);
+
+  const nWon = buildNotice([{ tag: '账号1(yx=1)', yx: '1', kind: 'won', failed: false, lines: ['✅ 抢到券'], prizes: ['7元充值立减券｜满50元及以上可用'] }], cfg);
+  check('成功 → 不进告警分流', matchesAlertRouting(nWon.title + nWon.content), false);
+
+  const nAlready = buildNotice([{ tag: '账号1(yx=1)', yx: '1', kind: 'already', failed: false, lines: ['ℹ️ 本周已参与（160003）'], prizes: [] }], cfg);
+  check('已参与 → 不进告警分流', matchesAlertRouting(nAlready.title + nAlready.content), false);
+
+  const nSkip = buildNotice([{ tag: '账号1(yx=1)', yx: '1', kind: 'skipped', failed: false, lines: ['ℹ️ 本次跳过：距上次现签不足 10 分钟，本轮跳过'], prizes: [] }], cfg);
+  check('限频跳过 → 不进告警分流', matchesAlertRouting(nSkip.title + nSkip.content), false);
+
+  // 6) 凭证失效仍必须命中（回归保护）
+  const nInvalid = buildNotice([{ tag: '账号1(yx=1)', yx: '1', kind: 'error', invalid: true, failed: true, lines: ['❌ 换票凭证已失效，请重新登录…'], prizes: [] }], cfg);
+  check('凭证失效 → 命中告警分流', matchesAlertRouting(nInvalid.title + nInvalid.content), true);
+
+  if (!process.exitCode) console.log('全部通过');
+}
+
+if (require.main === module) {
+  if (process.argv.includes('--selfcheck')) {
+    selfcheck();
+  } else {
+    main().catch(onFatal);
+  }
+}
+
+async function onFatal(e) {
+  const msg = e && e.message ? e.message : String(e);
+  logErr('❌ 发生异常: ' + msg);
   process.exitCode = 1;
   // 顶层兜底也必须发通知，否则「跑挂了」在面板里静默
   try {
-    await notify(`${TASK_TITLE} ❌ 发生异常`, `❌ 发生异常: ${noticeSafe(e && e.message ? e.message : e)}\n执行时间: ${hhmmShanghai()}（北京时间）`);
+    await notify(TASK_TITLE + ' ❌ 发生异常',
+      '❌ 发生异常: ' + noticeSafe(msg) + '\n执行时间: ' + hhmmShanghai() + '（北京时间）');
   } catch { /* 通知本身失败就只剩日志 */ }
-});
+}
+
+module.exports = { drawOnce, buildNotice, isTransientCode, matchesAlertRouting, selfcheck };
