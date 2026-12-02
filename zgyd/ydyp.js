@@ -12,7 +12,8 @@
  *
  * 环境变量(可选, 前缀 CLOUD139_, 亦可用 $argument 同名键覆盖):
  *   已移除: CLOUD139_CLICK_NUM(原为「戳一下」次数, 默认 15)。实测点已完成任务零收益, 见 api.clickTask 的注释
- *   CLOUD139_DRAW_TIMES=1        抽奖次数
+ *   已移除: CLOUD139_DRAW_TIMES(原为抽奖次数)。抽奖端点 2026-12-02 实测下线、整步已退役(见 Et 上方注释),
+ *             该变量填了也不再被读取 —— 不要为了「多抽几次」去找它
  *   CLOUD139_TASKLIST_V3=1       1=走 taskListV3(默认), 0=强制走旧 V2 任务列表(排障用)
  *   CLOUD139_TIMEOUT=5000        单请求超时(毫秒)
  *   CLOUD139_DELAY_MIN/MAX       请求间隔(毫秒)
@@ -27,6 +28,10 @@
  *     只有 App 抓到的真实值 → code=0 且豆数到账。它是 App 原生层回填到 sessionStorage 的加密设备指纹(密钥在 App 内), 脚本算不出来,
  *     只能采集一次长期复用(11-03 采到的值 11-04 仍成功 ⇒ 每次安装稳定, 不是会话级)。
  *     获取方式: 移动云盘 App → 云朵中心 → 点一个「可领取」气泡, 抓包工具对该 receiveV3 请求「复制为 cURL」, 取 body 里的 deviceId 填入本变量
+ *     形状(2026-12-02 实测): 真实值 **89 字符**(末尾带 `==`, 长度不是 4 的倍数 ⇒ 不是规范 base64,
+ *             别用「解码后字节数」校验它), 与 GET /ycloud/signin/page/startSignIn?client=app&deviceId=<同值>
+ *             的 URL 参数**完全一致**(同一账号同一时刻)。旧注释里的「44 字符」是当年**派生尝试**的形状, 不是 App 真值的形状 ——
+ *             填完后别按 44 字符去「校验」抓到的值, 那会把真值判成错的
  *
  * 宿主说明: 本脚本同时兼容 Surge / Loon / Stash / Egern / Shadowrocket / Quantumult X / Node.js，
  *   但实际部署宿主 = 青龙面板(Node ≥18，无 npm 依赖)。
@@ -672,7 +677,6 @@ const u = {
 		defaults: {
 			upload: !1,
 			push: !0,
-			drawTimes: 1,
 			delayMin: 1e3,
 			delayMax: 1500,
 			timeout: 5e3,
@@ -3148,7 +3152,8 @@ function ct() {
 		uploadTimes: ptimes(ut(e, ["uploadTimes"], lt([`${r}_UPLOAD_TIMES`, "cloud139_upload_times"], t.uploadTimes)), t.uploadTimes),
 		push: et(ut(e, ["push"], lt([`${r}_PUSH`, "cloud139_push"], t.push))),
 		tasklistV3: et(ut(e, ["tasklistV3", "taskListV3"], lt([`${r}_TASKLIST_V3`, "cloud139_tasklist_v3"], t.tasklistV3))),
-		drawTimes: tt(ut(e, ["drawTimes"], lt([`${r}_DRAW_TIMES`, "cloud139_draw_times"], t.drawTimes)), t.drawTimes),
+		// 抽奖次数(CLOUD139_DRAW_TIMES)已随抽奖步骤退役而**下线**(2026-12-02): 没有读取方就不该保留配置项,
+		// 否则用户改它却什么都不发生(静默无效配置) —— 与头部注释的「已移除」保持一致。
 		delayMin: tt(ut(e, ["delayMin"], lt([`${r}_DELAY_MIN`, "cloud139_delay_min"], t.delayMin)), t.delayMin),
 		delayMax: tt(ut(e, ["delayMax"], lt([`${r}_DELAY_MAX`, "cloud139_delay_max"], t.delayMax)), t.delayMax),
 		requestTimeout: tt(ut(e, ["timeout"], lt([`${r}_TIMEOUT`, "cloud139_timeout"], t.timeout)), t.timeout),
@@ -3868,7 +3873,7 @@ function aggregateSsoOutcome(primary, backup) {
 // ——— 下游业务端点的步骤级失败分类(B3) —————————————————————————————
 // 实测业务码(采集 2026-10-27, 真凭证实测; 事实底座
 // .trellis/tasks/10-27-ydyp-auth-hardening/research/probe-findings.md §5.3/§5.5):
-//   0     → drawInfo / backupgift/info / taskExpansion / getByMarketRuleName / V2 taskList / click 都是成功
+//   0     → backupgift/info / taskExpansion / getByMarketRuleName / V2 taskList / click 都是成功
 //   90001 → 上述全部端点(未带/失效 jwtToken)统一回 {"code":90001,"msg":"未登录"} → 凭证类
 //   500   → click {"code":500,"msg":"TaskNotFound"}      → 任务 id 不在当前任务表(脚本该修)
 //   501   → click {"code":501,"msg":"参数校验异常"}      → 请求构造错(脚本该修)
@@ -3877,16 +3882,14 @@ function aggregateSsoOutcome(primary, backup) {
 // ⚠ 90001 是**下游**码, 与换票用的 AUTH_CREDENTIAL_CODES(200050409) 是两套, 故意不共用常量。
 const STEP_CREDENTIAL_CODES = [90001],
 	STEP_SCRIPT_CODES = [500, 501],
-	// 已结束类业务码: 实测 2026-11-02 GET /market/playoffic/draw → {"code":602,"msg":"活动已结束"}。
-	// 它是**服务端明确的「活动结束」**, 不是「接口不可用」, 也不属脚本该修: 只记 ⚠️ 提示 + 进度,
-	// 不进 errors、不影响退出码(见 error-handling.md「外部服务故障不该污染退出码」)。
-	// 未列入本表的其它码仍 fail-closed 归「未知业务码」。
-	STEP_ENDED_CODES = [602],
 	// 归类为「脚本该修」的码必须带可行动含义: 500 是任务表过期, 501 是请求构造错 —— 两者都在用户能改的范围
 	STEP_SCRIPT_HINTS = {
 		500: "TaskNotFound(任务 id 不在当前任务表, 需更新任务表)",
 		501: "参数校验异常(请求构造错)"
 	};
+// 曾有 STEP_ENDED_CODES=[602]「活动已结束」: 2026-12-02 随抽奖步骤**一并退役**。602 的唯一实测来源就是
+// GET /market/playoffic/draw(该端点已下线), 只剩一个没有产生者的分支反而误导后来者。移除后 602 走下方
+// fail-closed → external(只记 ⚠️ + 进度, 不进 errors、不影响退出码), 安全网不变(见 error-handling.md)。
 // ——— receiveV3(云朵气泡领取)的业务码语义 —————————————————————————————
 // 来源: 2026-11-02 抓包 + **同一份** H5 bundle(img.mcloud.139.com/portal/mobilecloud/public/js/
 // 139newsignin.*.js 的 receiveCloudCom)的反向映射, 不是推断:
@@ -3941,16 +3944,7 @@ function classifyStepFailure(data, httpStatus) {
 		httpStatus: status,
 		msg: `code=${n} ${STEP_SCRIPT_HINTS[n]}`
 	};
-	// 5) 已结束类码 → external + 可读文案(实测 /market/playoffic/draw 回 602「活动已结束」)。
-	//    必须放在最后的 fail-closed **之前**: 否则 602 会被描述成「接口不可用(未知业务码 code=602)」——
-	//    把「活动真的结束了」说成「接口坏了」, 会引用户去做无效的等待/上报(2026-11-02 现网日志实例)。
-	if (STEP_ENDED_CODES.includes(n)) return {
-		kind: "external",
-		code: n,
-		httpStatus: status,
-		msg: "活动已结束"
-	};
-	// 6) 其余码一律 fail-closed 归外部故障: 不把上游变更误报成脚本 bug(否则每次 cron 都误报失败)
+	// 5) 其余码一律 fail-closed 归外部故障: 不把上游变更误报成脚本 bug(否则每次 cron 都误报失败)
 	return {
 		kind: "external",
 		code,
@@ -4128,17 +4122,21 @@ function wt(e) {
 //   4) 现行 H5 前端 6 个 bundle 中 shake-server/shakeIt/shakePrize 命中 0 → 不是我们路径写错。
 // 原代码在端点 404 时把 15 次失败吞成「摇一摇未中奖 x 15」(静默假成功), 故整步移除, 见本任务 PRD R4。
 // 若将来恢复: 复采步骤见 .trellis/tasks/archive/2026-10/10-27-ydyp-auth-hardening/research/probe-findings.md §4,
-//   加回时需同时恢复 Bt.shake 常量、doShake API 方法、步骤表条目与 shake() 步骤函数。
-const Bt = {
-		drawInfo: "https://caiyun.feixin.10086.cn/market/playoffic/drawInfo",
-		draw: "https://caiyun.feixin.10086.cn/market/playoffic/draw"
-	},
-	Tt = {
+//   加回时需同时恢复 shake 端点常量、doShake API 方法、步骤表条目与 shake() 步骤函数。
+//
+// 「抽奖」(原 GET /market/playoffic/{drawInfo,draw})已于 2026-12-02 退役:
+//   1) drawInfo 实测**读超时**(TCP 通、永不响应, 8s 级); Host 带 :7071 / 不带端口 / 直连 :7071 三种变体全挂(网关黑洞);
+//   2) 同域同 header 对照 GET /market/backupgift/info 0.2s 回 {"code":0,...} → 端口活着、jwtToken 有效, 只有 playoffic 路由死了;
+//   3) 现网 3 个 signin bundle(139newsignin.*.js)中 playoffic / 抽奖 命中 **0**; 2026-11-21 的 App 抓包 3234 条同样命中 0。
+//   结论: 功能被上游移除(不是脚本 bug、不是盐值/凭证问题)。留着只会在每次 cron 白等一次 8s 级超时,
+//   并在 tasks 里堆一行假进度 —— 与「摇一摇」同一处理方式。
+//   恢复前先复采: 确认前端重新出现入口 + 端点恢复响应(同域对照接口仍 code=0), 再加回常量 / Et 方法 / surplusNum / 步骤表条目。
+const Tt = {
 		info: "https://caiyun.feixin.10086.cn/market/backupgift/info",
 		receive: "https://caiyun.feixin.10086.cn/market/backupgift/receive"
 	};
 
-// 抽奖/备份四端点(B3): 实测这些接口全部存活(probe-findings §5.2 回 code:0), 但**将来下线时**
+// 备份两端点(B3): 实测这些接口全部存活(probe-findings §5.2 回 code:0), 但**将来下线时**
 // 4xx/5xx 会抛到步骤表 catch → reporter.errors → exit 1, 每次 cron 都误报失败(R3.1)。
 // 因此统一加 throwHttpErrors:!1(容错) + retry=1(下线时重试无意义, 只白等约 2s);
 // 判活改由 classifyStepFailure 按 **body 业务码** 做 —— HTTP 200 不等于成功。
@@ -4146,22 +4144,6 @@ const Bt = {
 // 不该污染退出码」); 脚本该修的失败(实测 500/501)仍进 errors → exit 1。
 function Et(e) {
 	return {
-		getDrawInfo: async function() {
-			return e.requestJson({
-				url: Bt.drawInfo,
-				method: "get",
-				headers: e.jwtHeaders,
-				throwHttpErrors: !1
-			}, 1)
-		},
-		doDraw: async function() {
-			return e.requestJson({
-				url: Bt.draw,
-				method: "get",
-				headers: e.jwtHeaders,
-				throwHttpErrors: !1
-			}, 1)
-		},
 		getBackupInfo: async function() {
 			return e.requestJson({
 				url: Tt.info,
@@ -4633,7 +4615,7 @@ class Ut {
 			"User-Agent": ft,
 			Accept: "*/*",
 			Host: "caiyun.feixin.10086.cn:7071"
-		}, this.drawTimes = t.drawTimes, this.parseCookie(), this.requester = function(e, t) {
+		}, this.parseCookie(), this.requester = function(e, t) {
 			return {
 				request: r,
 				requestJson: async function(e, t = 3) {
@@ -4730,8 +4712,13 @@ class Ut {
 	//   不带 deviceId             → code=615「活动太火爆啦，兑换失败」
 	//   派生/随机值(44 字符 b64) → code=614「活动太火爆啦，锁定失败」  ← 比不带更早失败, 证明服务端校验其内容
 	//   App 抓包值                → code=0, 豆数到账(1704→1710)
-	// 它是 App 原生层回填到 sessionStorage 的加密设备指纹, JWT 里的 sub.deviceId 是 32 hex、body 里是 44 字符 base64,
-	// 密钥在原生层 ⇒ 脚本无法计算, 只能采集一次配置复用(11-03 采到的值 11-04 仍成功, 跨天稳定)。
+	// 它是 App 原生层回填到 sessionStorage 的加密设备指纹。真实值的形状(2026-12-02 实测): **89 字符**,
+	// 末尾带 `==` 且长度不是 4 的倍数 ⇒ 它不是规范 base64, **不要**用「解码后字节数」去校验抓到
+	// 的值(按规范长度校验会把真值判成错); 判「像不像」只看「够长 + 带 == + 与 startSignIn 的 URL 参数相同」。
+	// 同一账号同一时刻, 它与 GET /ycloud/signin/page/startSignIn?client=app&deviceId=<同值> 的 URL 参数**完全一致**;
+	// JWT 里的 sub.deviceId 是 32 hex, 与这个 body 值**不是同一个东西** —— 上面那个「44 字符」是当年派生尝试的形状,
+	// 不是 App 真值的形状(按 44 字符去校验抓到的值会把真值判成错的)。
+	// 密钥在原生层 ⇒ 脚本无法计算, 只能采集一次配置复用(11-03 采到的值 11-04 仍成功, 跨天稳定; 12-02 采到的值当日 code=0)。
 	// 空/纯空白一律视为**未配置**: 调用方据此跳过本步、不发写请求(明知必败的空转只会每天制造假失败)。
 	// 返回值**不得**进日志/通知(等同设备标识); 调用方只打结论与获取步骤。
 	claimDeviceId() {
@@ -4756,7 +4743,7 @@ class Ut {
 				["签到", () => this.signinStatus()],
 				// 「戳一下」(盲点 task/click?id=319 十五次)已删除: 实测 319/609 均为 code:0 且云朵不变 → 零收益空转
 				["云盘任务", () => this.processTaskList("sign_in_3", "cloud_app")],
-				["抽奖", () => this.surplusNum()],
+				// 「抽奖」已删除(2026-12-02): 端点 /market/playoffic/{drawInfo,draw} 上游下线, 详见 Et 上方注释
 				["邮箱任务", () => this.processTaskList("newsign_139mail", "email_app")],
 				["上传任务", () => this.uploadForTask()],
 				["备份奖励", () => this.backupCloud()],
@@ -5155,22 +5142,6 @@ class Ut {
 			this.reporter.tasks.push(`${this.maskedAccount} 522 当月上传文件满100个: ${after.progress}/100, 还差 ${e} 个`)
 		} else {
 			this.reporter.tasks.push(`${this.maskedAccount} 522 当月上传文件满100个: 进度未知`)
-		}
-	}
-	async surplusNum() {
-		await this.sleep();
-		// B3: 先按业务码判活, 再读字段。端点下线(404/HTML/未知码) → ⚠️ + tasks, 不污染退出码(R3.1);
-		// 90001 → invalid 通道; 实测 500/501 → 抛错进 errors(R3.2)。不得把「接口不可用」当成「抽不了奖」
-		const info = await this.stepResult(() => this.api.getDrawInfo());
-		if (!this.acceptStepVerdict("抽奖", info.verdict)) return;
-		const t = info.data?.result?.surplusNumber || 0;
-		if (this.log(`剩余抽奖次数: ${t}`), t <= 50 - this.drawTimes) return;
-		for (let e = 0; e < this.drawTimes; e += 1) {
-			await this.sleep();
-			const d = await this.stepResult(() => this.api.doDraw());
-			// 不可用/凭证/脚本失败都不该继续发后续请求: 首次非 ok 即终止本步(避免 N 次空转)
-			if (!this.acceptStepVerdict("抽奖", d.verdict)) return;
-			this.log(`抽奖成功: ${d.data?.result?.prizeName||"(未返回奖品名)"}`)
 		}
 	}
 	// 云朵统计改走新网关 getCloudNum(旧的签到页领取接口已 404, 相关常量与方法已删除)。
@@ -5642,7 +5613,7 @@ async function runSelfCheck() {
 	const wireJwt = (primary, backup) => {
 		const rep = mkReporter();
 		const u = new Ut("Basic ZGVmYXVsdDoxMjM0NTY=#13912345678", {
-			drawTimes: 0, requestTimeout: 1e3, uploadEnabled: !1
+			requestTimeout: 1e3, uploadEnabled: !1
 		}, rep);
 		u.api.ssoForMCloud = async () => primary;
 		u.api.ssoForPortal = async () => backup;
@@ -5674,8 +5645,8 @@ async function runSelfCheck() {
 		["sso interface 通知正文不含 detail 原文", String(wIface.rep.errors[0] || "").includes("FAKE_HT"), !1],
 		["sso credential 通知日志不含 detail 原文", wCred.rep.lines.some(l => String(l).includes("FAKE_RAW")), !1]
 	);
-	// B2 回归网: 驱动真实的 API 工厂与 URL 常量表(不是抄一份实现), 锁住「已下线的摇一摇/死代码不得被重新引入」
-	// 与「抽奖/做任务点击 API 必须仍在」。任一删除或复活都会让下列断言转红。
+	// B2 回归网: 驱动真实的 API 工厂与 URL 常量表(不是抄一份实现), 锁住「已下线的摇一摇/抽奖与死代码不得被重新引入」
+	// 与「做任务点击 API 必须仍在」。任一删除或复活都会让下列断言转红。
 	// ⚠ 2026-11-02: 「戳一下」**步骤**已删除(实测点已完成任务零收益), 但其 API 方法必须保留 ——
 	//   doTask(做任务)靠它, 删了会让做任务静默失效。下面两条一正一反同时锁住。
 	const apiProbe = {
@@ -5687,7 +5658,11 @@ async function runSelfCheck() {
 	eqCases.push(
 		["B2 摇一摇已移除: Et() 无 doShake", "doShake" in probePlay, !1],
 		["B2 摇一摇已移除: 无 shake() 步骤函数", typeof Ut.prototype.shake, "undefined"],
-		["B2 抽奖必须保留: Bt 仍含 drawInfo 与 draw", [Object.values(Bt).some(u => u.endsWith("/playoffic/drawInfo")), Object.values(Bt).some(u => u.endsWith("/playoffic/draw"))], [!0, !0]],
+		// 抽奖步骤已于 2026-12-02 退役(端点 playoffic/drawInfo 实测读超时 + 前端/App 双零引用)。
+		// 三条反向锁: 常量/API 方法/步骤函数任一被改回去(或留下悬空引用)都会转红; 步骤表那一层在下面 deadRun 块。
+		["B2 抽奖已退役: 无 drawInfo/draw 端点常量", [(function () { try { return typeof Bt } catch (e) { return "declared-later(tdz)" } })(), /playoffic/.test(String(Tt.info) + String(Tt.receive))], ["undefined", !1]],
+		["B2 抽奖已退役: Et() 无 getDrawInfo/doDraw", ["getDrawInfo" in probePlay, "doDraw" in probePlay], [!1, !1]],
+		["B2 抽奖已退役: Ut 无 surplusNum 步骤函数", typeof Ut.prototype.surplusNum, "undefined"],
 		["B2 死代码 getPrizeLog 已删除", "getPrizeLog" in probeSign, !1],
 		["B2 做任务点击 API 必须保留(doTask 依赖): clickTask 仍是方法", typeof probeSign.clickTask, "function"],
 		// 「戳一下」步骤函数必须**不存在**(2026-11-02 删除)。另: 步骤表本身的断言在下方 deadRun 块
@@ -5703,7 +5678,6 @@ async function runSelfCheck() {
 	const mkUnit = (cfg = {}, cookie = FAKE_COOKIE) => {
 			const rep = mkReporter();
 			const u = new Ut(cookie, Object.assign({
-				drawTimes: 0,
 				requestTimeout: 1e3,
 				uploadEnabled: !1
 			}, cfg), rep);
@@ -5811,30 +5785,10 @@ async function runSelfCheck() {
 		["B3 做任务成功/未登录/500/501/不可用 五种输出互不相同", new Set([dtOkText, dtCredText, dtScriptThrown, dtParamThrown, dtExtText]).size, 5],
 		["B3 做任务 404 进度文案不命中失效分流", matchesAlertRouting(dtExt.rep.tasks[0] || ""), !1]
 	);
-	// ——— B3 接线回归网: 抽奖 / 备份(含写操作不谎称已领取) / 旧签到 / V2 任务列表 / API 容错开关 ———
-	const mkDraw = data => {
-			const { u, rep } = mkUnit({ drawTimes: 1 });
-			u.api.getDrawInfo = async () => data, u.api.doDraw = async () => ({
-				code: 0,
-				result: {
-					prizeName: "FAKE_PRIZE"
-				}
-			});
-			return { u, rep }
-		},
-		drawExt = mkDraw("<html><body>404 Not Found</body></html>"),
-		drawOk = mkDraw({
-			code: 0,
-			result: {
-				surplusNumber: 50
-			}
-		}),
-		drawExtThrown = await drive(() => drawExt.u.surplusNum()),
-		drawOkThrown = await drive(() => drawOk.u.surplusNum()),
-		// R3: 602 = 活动已结束(2026-11-02 实测 GET /market/playoffic/draw → {"code":602,"msg":"活动已结束"})
-		drawEnded = mkDraw({ code: 602, msg: "活动已结束" }),
-		drawEndedThrown = await drive(() => drawEnded.u.surplusNum()),
-		mkBackup = (infoData, expData) => {
+	// ——— B3 接线回归网: 备份(含写操作不谎称已领取) / 旧签到 / V2 任务列表 / API 容错开关 ———
+	// (抽奖夹具已于 2026-12-02 随步骤退役删除: 端点 playoffic/{drawInfo,draw} 上游下线,
+	//  surplusNum()/getDrawInfo()/doDraw() 与 602「活动已结束」分支都已不存在, 无人可驱动。)
+	const mkBackup = (infoData, expData) => {
 			const { u, rep } = mkUnit();
 			return u.api.getBackupInfo = async () => infoData, u.api.receiveBackupReward = async () => ({
 				code: 0,
@@ -5918,7 +5872,7 @@ async function runSelfCheck() {
 		spyEt = Et(apiSpy),
 		spyFt = Ft(apiSpy),
 		spySign = Yt(apiSpy);
-	await spyEt.getDrawInfo(), await spyEt.doDraw(), await spyEt.getBackupInfo(), await spyEt.receiveBackupReward();
+	await spyEt.getBackupInfo(), await spyEt.receiveBackupReward();
 	await spyFt.doSignin(), await spyFt.getTaskList("sign_in_3"), await spyFt.getTaskExpansion(), await spyFt.receiveTaskExpansion("FAKE_DATE");
 	// ⚠ 这里**不要**再驱动 spyFt.clickTask(): 「戳一下」步骤已删除, 本回归网只统计"步骤会发起"的调用点。
 	//   api.clickTask 的存在由 B2 的 typeof 断言 + doTask 驱动回归网锁住, 不靠这里的计数。
@@ -5931,30 +5885,18 @@ async function runSelfCheck() {
 		deviceId: "FAKE_DEVICE_ID"
 	});
 	eqCases.push(
-		// AC2: 抽奖端点下线 → 只提示 + 进度, 不进 errors, 正常路径不变
-		["B3 抽奖端点 HTML 404 → 不进 errors", drawExt.rep.errors.length, 0],
-		["B3 抽奖端点 HTML 404 → 进 tasks(进度)", drawExt.rep.tasks.length, 1],
-		["B3 抽奖端点 HTML 404 → 不抛异常(exit 保持 0)", drawExtThrown, ""],
-		["B3 抽奖端点 HTML 404 → 不谎报抽奖成功", drawExt.rep.lines.some(l => String(l).includes("抽奖成功")), !1],
-		["B3 抽奖正常路径不变(code:0 → 继续抽奖)", [drawOkThrown, drawOk.rep.lines.some(l => String(l).includes("FAKE_PRIZE"))], ["", !0]],
-		// R3: 602 = 活动已结束。旧行为把 602 当「未知业务码」→「接口不可用」: 把「真结束」说成「接口坏了」
-		["R3 classifyStepFailure 602 → external", classifyStepFailure({
+		// 抽奖夹具/断言已随抽奖步骤退役(2026-12-02)一并删除: 端点 playoffic/{drawInfo,draw} 上游下线,
+		// surplusNum() 与 602「活动已结束」分支都已不存在 —— 留着只会是悬空引用。
+		// 它们原本锁的通用安全网(外部故障不进 errors / 不污染退出码)由下方「备份端点 HTML 404」
+		// 与 deadRun 块继续锁住, 所以删的是夹具而不是覆盖。
+		["B3 602 已无专属分支: 仍走 fail-closed 归 external(不污染退出码)", classifyStepFailure({
 			code: 602,
 			msg: "活动已结束"
 		}).kind, "external"],
-		["R3 602 文案含「活动已结束」且不含「接口不可用」", (() => {
-			const v = classifyStepFailure({
-				code: 602,
-				msg: "活动已结束"
-			});
-			return [v.msg.includes("活动已结束"), v.msg.includes("接口不可用")]
-		})(), [!0, !1]],
-		["R3 抽奖遇 602 → 不进 errors", drawEnded.rep.errors.length, 0],
-		["R3 抽奖遇 602 → 进 tasks(进度)", drawEnded.rep.tasks.length, 1],
-		["R3 抽奖遇 602 → 不抛异常(exit 保持 0)", drawEndedThrown, ""],
-		["R3 抽奖遇 602 日志含「活动已结束」/不含「接口不可用」", [drawEnded.rep.lines.some(l => String(l).includes("活动已结束")), drawEnded.rep.lines.some(l => String(l).includes("接口不可用"))], [!0, !1]],
-		["R3 抽奖遇 602 不谎报抽奖成功", drawEnded.rep.lines.some(l => String(l).includes("抽奖成功")), !1],
-		["R3 抽奖遇 602 进度文案不命中失效分流", matchesAlertRouting(drawEnded.rep.tasks[0] || ""), !1],
+		["B3 602 文案不再宣称「活动已结束」(该分支已随抽奖退役)", classifyStepFailure({
+			code: 602,
+			msg: "活动已结束"
+		}).msg.includes("活动已结束"), !1],
 		// AC3: 备份端点下线 → 同上
 		["B3 备份端点 HTML 404 → 不进 errors", backupExt.rep.errors.length, 0],
 		["B3 备份端点 HTML 404 → 进 tasks(进度)", backupExt.rep.tasks.length, 1],
@@ -5971,9 +5913,9 @@ async function runSelfCheck() {
 		["B3 V2 任务列表 HTML 404 → 不进 errors 只记进度", [tlExtThrown, tlExt.rep.errors.length, tlExt.rep.tasks.length], ["", 0, 1]],
 		["B3 V2 任务列表 90001 → 进 invalid", [tlCredThrown, tlCred.rep.invalid.length, tlCred.rep.errors.length], ["", 1, 0]],
 		["B3 V2 任务列表 code:0 → 正常执行不记异常", [tlOkThrown, tlOk.rep.errors.length, tlOk.rep.tasks.length], ["", 0, 0]],
-		// AC1: 8 处 P1 调用点 + receiveV3 全部具备 throwHttpErrors:!1 ∧ retry=1
-		// 计数从 10 降回 9: 「戳一下」步骤删除后 task/click 不再由任何步骤发起(doTask 只在 WAIT 任务时发)
-		["B3+B4 9 个下游 API 调用点全部走分类", apiCfg.length, 9],
+		// AC1: 6 处调用点 + receiveV3 全部具备 throwHttpErrors:!1 ∧ retry=1
+		// 计数演变: 10 → 9(「戳一下」步骤删除)、9 → 7(抽奖 getDrawInfo/doDraw 随步骤退役, 2026-12-02)
+		["B3+B4 7 个下游 API 调用点全部走分类", apiCfg.length, 7],
 		["B3 下游 API 全部关掉 throwHttpErrors", apiCfg.every(c => !1 === c[1]), !0],
 		["B3 下游 API 全部单次调用(不做无效重试)", apiCfg.every(c => 1 === c[2]), !0],
 		// 🔴 空 body 回归网: receiveV3 改回 `data: {}`(或漏传 payload)时本条必转红
@@ -5983,7 +5925,7 @@ async function runSelfCheck() {
 			cloudType: 0,
 			deviceId: "FAKE_DEVICE_ID"
 		})],
-		["B3 下游 API 覆盖面(抽奖/备份/膨胀/旧签到/V2 任务列表)", [apiCfg.some(c => String(c[0]).includes("/playoffic/drawInfo")), apiCfg.some(c => String(c[0]).includes("/backupgift/receive")), apiCfg.some(c => String(c[0]).includes("/taskExpansion")), apiCfg.some(c => String(c[0]).includes("/getByMarketRuleName")), apiCfg.some(c => String(c[0]).includes("/signin/task/taskList"))], [!0, !0, !0, !0, !0]],
+		["B3 下游 API 覆盖面(备份/膨胀/旧签到/V2 任务列表)", [apiCfg.some(c => String(c[0]).includes("/playoffic/drawInfo")), apiCfg.some(c => String(c[0]).includes("/backupgift/receive")), apiCfg.some(c => String(c[0]).includes("/taskExpansion")), apiCfg.some(c => String(c[0]).includes("/getByMarketRuleName")), apiCfg.some(c => String(c[0]).includes("/signin/task/taskList"))], [!1, !0, !0, !0, !0]],
 		// 反向锁: 步骤层面再也**不得**出现 task/click(戳一下已删); doTask 只在 WAIT 任务时调它,
 		// 而它走的是步骤内的 api.clickTask, 不经过本回归网。把戳一下步骤加回去 → 本条转红。
 		["B3 步骤层面不再有 task/click 调用点", apiCfg.some(c => String(c[0]).includes("/signin/task/click")), !1]
@@ -6195,7 +6137,7 @@ async function runSelfCheck() {
 	// 且不得把「接口不可用」写成「真的没奖励/未领取」。
 	const deadRun = mkUnit(),
 		DEAD_BODY = "<html><body>404 Not Found</body></html>",
-		deadMethods = ["initTaskStatus", "getSignInfoV3", "getSigninStatus", "doSignin", "clickTask", "getTaskListV3", "getTaskList", "getDrawInfo", "getCloudNumV3", "receiveV3", "getBackupInfo", "getTaskExpansion"];
+		deadMethods = ["initTaskStatus", "getSignInfoV3", "getSigninStatus", "doSignin", "clickTask", "getTaskListV3", "getTaskList", "getCloudNumV3", "receiveV3", "getBackupInfo", "getTaskExpansion"];
 	deadRun.u.jwt = async () => !0;
 	for (const m of deadMethods) deadRun.u.api[m] = async () => DEAD_BODY;
 	// 包 drive: run() 现在可能早抛 config_missing(手机号解析失败), 裸 await 会让自检**崩栈**而不是打 FAIL
@@ -6206,10 +6148,11 @@ async function runSelfCheck() {
 		// 让「步骤表」断言干净地转红, 而不是在 .some() 上崩栈(2026-11-21 变异测试踩到)
 		deadSteps = deadRun.u.stepResults || [];
 	eqCases.push(
-		// 步骤表回归: 「戳一下」(盲点 task/click?id=319 十五次)已于 2026-11-02 删除。
-		// 驱动的是**真实** run()(下面刚跑过), 看它实际执行了哪些步骤 —— 把这一行加回去必让两条都转红。
+		// 步骤表回归: 「戳一下」(盲点 task/click?id=319 十五次)已于 2026-11-02 删除、
+		// 「抽奖」已于 2026-12-02 删除。驱动的是**真实** run()(下面刚跑过), 看它实际执行了哪些步骤。
 		["B3 步骤表里没有「戳一下」", deadSteps.some(s => "戳一下" === s.name), !1],
-		["B3 步骤表条目数 = 8(戳一下已删除)", deadSteps.length, 8],
+		["B3 步骤表里没有「抽奖」(上游下线已退役)", deadSteps.some(s => "抽奖" === s.name), !1],
+		["B3 步骤表条目数 = 7(戳一下/抽奖均已删除)", deadSteps.length, 7],
 		["B3 全端点 404 → 不进 errors(exit 保持 0)", deadRun.rep.errors.length, 0],
 		["B3 全端点 404 → 不归 invalid(不误报凭证失效)", deadRun.rep.invalid.length, 0],
 		["B3 全端点 404 → 每步都未抛异常", deadSteps.every(s => s.ok), !0],
@@ -6798,7 +6741,6 @@ async function runSelfCheck() {
 	const fakePhoneToken = "bW9iaWxlOjEzOTEyMzQ1Njc4OkZBS0VSRVNU",
 		phoneOk = "13912345678",
 		cookieUnit = cookie => new Ut(cookie, {
-			drawTimes: 0,
 			requestTimeout: 1e3,
 			uploadEnabled: !1
 		}, mkReporter()),
