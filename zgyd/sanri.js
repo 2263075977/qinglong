@@ -327,6 +327,11 @@ const CODE_CREDENTIAL = '40';             // 顶层凭证类业务码（code:"40
 // 判定用 explain==='SCORE_REFUSE' 或 risk===true，**不要**只看 code:-1 或 message 文案
 // （code:-1 是通用失败码，message 是给人看的自由文本，都可能变）。
 const CODE_SIGN_ALREADY = '-9014';   // 签到幂等：本日已签到（2026-11-29 实测）
+// 「活动太火爆啦，请稍后重试」（2026-12-02 实测 residueLotteryCount 返回 code=999）。
+// 语义来自服务端原文（明确写了「稍后重试」），**不是**从自由文本猜的语义：
+// 它和 429/502 同一类（瞬时），旧代码归 UNKNOWN → 整轮报失败、退出码 1，纯噪声。
+// 注意：这条只在「服务/活动繁忙」时出现，与风控 SCORE_REFUSE（-1）不同 —— 后者有 risk:true 结构字段。
+const CODE_BUSY = '999';
 const CODE_RISK = '-1';
 const RISK_EXPLAIN = 'SCORE_REFUSE';
 // 风控冷却：命中后静默这么久（秒），期间不再发任何业务请求。
@@ -357,6 +362,7 @@ const KIND = {
   NO_CREDENTIAL: 'no_credential', // 三条来源全都没拿到 token —— 零业务请求
   RISK: 'risk_refused',   // 风控评分拒绝（SCORE_REFUSE）—— 不是凭证问题，冷却后重试
   MINT_TRANSIENT: 'mint_transient', // 网关瞬时故障（429/5xx/空响应）—— 重试即可，不是模板问题
+  BUSY: 'busy',           // 服务端「活动太火爆，请稍后重试」（code=999）—— 瞬时，下轮再试
 };
 
 // 需要脱敏的键（日志与通知都要过一遍）。
@@ -1496,6 +1502,12 @@ function classify(family, res) {
   //    所以先不分外壳统一认一次（resultCode 外壳里没有 code 字段，不会误伤）
   const genericCode = payload.code === undefined || payload.code === null ? '' : String(payload.code);
   if (genericCode === CODE_CREDENTIAL) return done(KIND.CREDENTIAL, genericCode);
+  // 服务端繁忙（code=999「活动太火爆啦，请稍后重试」）：瞬时，归 BUSY。
+  // 必须在各 family 分支之前判 —— lottery 外壳的 code 就是 999，落到 UNKNOWN 会让整轮判失败。
+  if (genericCode === CODE_BUSY) return done(KIND.BUSY, genericCode, '服务繁忙，稍后重试');
+  if (payload.resultCode !== undefined && String(payload.resultCode) === CODE_BUSY) {
+    return done(KIND.BUSY, CODE_BUSY, '服务繁忙，稍后重试');
+  }
 
   // ③.5 风控评分拒绝（2026-11-28 实测抽奖 lottery/lottery）：
   //   {"code":-1,"message":"访问过于频繁,请稍后再试",
@@ -1783,6 +1795,14 @@ async function runDraws(account, cfg, entry, today, deps = {}) {
     const residueCls = classify('lottery', residueRes);
     log(`${label} residueLotteryCount → HTTP ${residueRes.httpStatus} ${describeClass(residueCls)}`);
     if (!residueCls.ok) {
+      // 服务端繁忙（999 活动太火爆）：**不是失败**，下一次 cron 再查即可。
+      // 不标 error（否则整账号判失败 + 退出码 1），也不标 empty（那会被当成「确实 0 次」的结论写进状态）。
+      if (residueCls.kind === KIND.BUSY) {
+        item.settlement = 'skip';
+        item.detail = '查次数时服务繁忙（999），下次再试';
+        out.push(item);
+        continue;
+      }
       item.detail = residueCls.kind === KIND.CREDENTIAL
         ? '查抽奖次数时凭证已失效'
         : `查抽奖次数失败（${describeFailure(residueCls)}）`;
@@ -1847,6 +1867,10 @@ async function runDraws(account, cfg, entry, today, deps = {}) {
       item.detail = '抽奖时凭证已失效';
       out.push(item);
       break;
+    } else if (drawCls.kind === KIND.BUSY) {
+      // 抽的时候服务端繁忙：次数**没被消耗**（服务端没受理），下次重试即可
+      item.settlement = 'skip';
+      item.detail = '抽奖时服务繁忙（999），次数保留，下次再试';
     } else if (drawCls.kind === KIND.RISK) {
       // 风控评分拒绝：不是失败、不是凭证问题，冷却后重试即可。
       // 次数**不会被消耗**（实测抽完 residue 仍是 1），所以不标 invalid、不计入 problems。
@@ -1872,6 +1896,7 @@ function describeFailure(cls) {
     return `任务不存在（resultCode=${cls.code}）—— taskId 可能随批次变更，改 SANRI_TASK_ID`;
   }
   if (cls.kind === KIND.CONTRACT) return '请求体契约漂移(HTTP 400 缺必需字段)，请更新脚本';
+  if (cls.kind === KIND.BUSY) return `服务繁忙（code=${cls.code || '999'}），稍后重试即可`;
   if (cls.kind === KIND.CREDENTIAL) return `凭证类失败（code=${cls.code || 'HTTP'}）`;
   if (cls.kind === KIND.ACTIVITY_GONE) {
     return `活动信息错误/非抽奖活动（code=${cls.code}）—— activityId 可能随批次变更，改 SANRI_ACTIVITIES`;
@@ -2267,6 +2292,11 @@ async function runAccount(account, index, cfg, deps = {}) {
         reporter.kind = KIND.CREDENTIAL;
         // 凭证已失效：同一个 token 接着查抽奖只会重复失败，不再往下跑
         return reporter;
+      } else if (signed.kind === KIND.BUSY) {
+        // 服务端繁忙（999 活动太火爆）：签到没受理，**不是失败**，下次 cron 再试
+        reporter.kind = 'external';
+        logWarn(`${tag} ⚠️ 签到遇服务繁忙（999），本轮跳过`);
+        reporter.lines.push('⚠️ 本轮未签到：服务端繁忙（999 活动太火爆），下次自动重试');
       } else {
         reporter.failed = true;
         reporter.lines.push(`❌ 签到失败：${describeFailure(signed.cls)}`);
@@ -4229,6 +4259,36 @@ ${n2.content}`;
         check('empty200-retried', calls3, MINT_TRANSIENT_RETRY_SEC.length + 1);
         check('empty200-kind', rep200.kind, 'external');
         check('empty200-not-invalid', rep200.invalid, false);
+
+      // ---- code=999「活动太火爆啦，请稍后重试」归 BUSY（2026-12-02 实测）----
+      // 旧行为：归 UNKNOWN → 整账号判失败 + 退出码 1，只因为服务端说「忙」。
+      const BUSY_LOTTERY = { code: '999', msg: '活动太火爆啦，请稍后重试', data: null, success: false };
+      check('cls-busy-lottery', C('lottery', BUSY_LOTTERY).kind, KIND.BUSY);
+      check('cls-busy-not-failed', C('lottery', BUSY_LOTTERY).ok, false);
+      check('cls-busy-not-credential', C('lottery', BUSY_LOTTERY).kind !== KIND.CREDENTIAL, true);
+      check('cls-busy-not-unknown', C('lottery', BUSY_LOTTERY).kind !== KIND.UNKNOWN, true);
+      // 另一个外壳（task/* 用 resultCode）
+      check('cls-busy-task', C('task', { resultCode: 999, msg: '活动太火爆啦，请稍后重试' }).kind, KIND.BUSY);
+      check('cls-busy-code-const', CODE_BUSY, '999');
+      // 文案不得把「忙」说成失败/未知
+      check('describe-busy-wording', describeFailure(C('lottery', BUSY_LOTTERY)).includes('稍后重试'), true);
+      check('describe-busy-not-unknown', describeFailure(C('lottery', BUSY_LOTTERY)).includes('未知业务码'), false);
+      // 抽奖查次数遇 999：不得把账号判失败
+      {
+        let calls4 = 0;
+        const dBusy = authDeps((req) => {
+          const p4 = req.path;
+          if (p4 === 'task/getTaskSignInfo') {
+            return reply({ resultCode: 0, data: { accumulateCount: 2, signToday: true, skuList: [] } });
+          }
+          if (p4 === 'lottery/residueLotteryCount') return reply(BUSY_LOTTERY);
+          throw new Error(`不该走到 ${p4}`);
+        }, {});
+        const repBusy = await runAccount(fakeAccount(50), 0, makeTestCfg(), dBusy);
+        check('busy-draw-not-failed', repBusy.failed, false);
+        check('busy-draw-not-invalid', repBusy.invalid, false);
+        check('busy-draw-verdict', buildNotice([repBusy], makeTestCfg()).title.includes('签到完成'), true);
+      }
       }
       check('net-retry-no-throw', netThrow, '');
         check('net-retry-attempts', mintCalls, MINT_TRANSIENT_RETRY_SEC.length + 1);
