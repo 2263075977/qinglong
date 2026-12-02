@@ -1,45 +1,47 @@
 #!/usr/bin/env node
 // cron: 35 8,20 * * *
 // new Env('中国移动7日打卡');
-// description: 中国移动 App「7日打卡分百万」每日打卡 + 每日 2 次夺宝抽奖（COC 画布活动；loginCheck 可重放换票，无需每天抓包）
+// description: 中国移动 App「7日打卡分百万」每日打卡 + 每日 2 次夺宝抽奖（COC 画布活动；autoLogin 现签 + templatePrize 打卡，无需抓包）
 /**
- * 这条活动是什么（规则来自活动页；接口契约见 .trellis/tasks/12-01-cmcc-qd7-checkin/ 与
- * .trellis/spec/qinglong/cmcc-qd7-checkin.md，2026-12-01 真实抓包 + 本机重放实测）
+ * 这条活动是什么（规则来自活动页；接口契约见 .trellis/spec/qinglong/cmcc-qd7-checkin.md，
+ * 2026-12-01 真实抓包 + 2026-12-02 真机验证）
  *   每天打卡 1 次，连续 7 天给 3/5/7 天节点奖励（0.5 元 / 1 元 / 2 元话费券，V4-V5 更高）；
  *   打卡当天额外获得「天天抽奖」次数（每日 2 次，实测每日最多 2 次）。
  *   活动页 https://dev.coc.10086.cn/coc/web6/dailyLoginEvent/index
  *
- * 凭证模型：可重放的 loginCheck（与 zgyd/qwhd.js 的「换票 blob」同一模式）
+ * 凭证模型：autoLogin 现签 → UID → loginCheck(verifyType=3) → User-Token
  *   业务请求的鉴权只有一个 cookie：User-Token=000_<32hex>（Max-Age=1800，30 分钟）。
- *   抓到的 POST /coc/user/loginCheck（body {cocEnContent} + 头 coc-aurora / coc-en-version）
- *   **可原样重放**：2026-12-01 实测连放多次，每次都返回 code=0 与一张**全新的** User-Token，
- *   且响应 data 里直接给出打卡需要的 provinceCode / maskedMobile / userId。
- *   → 抓一次，之后永久自动换票，不需要每天进 App。
- *   blob 失效时（服务端回非 0 业务码）只能人工重抓一次，文案会点名 QD7_ACCOUNTS。
+ *   早期靠「重放一份 loginCheck 密文 blob」，**实测 blob 约 24 小时就失效**（2026-12-02：
+ *   12-01 06:22 抓的 blob，12-02 08:35 起稳定回 0110508102「统一门户认证系统异常」）。
+ *   现在改为脚本自己现签（复用 zgyd/qwhd.js 已逆出并每日验证的 App 网关签名）：
+ *     POST https://client.app.coc.10086.cn/biz-orange/LN/uamonekeylogin/autoLogin
+ *       → Set-Cookie 里取 UID（mhrz<hex>）
+ *     POST /coc/user/loginCheck  {cocEnContent: AES-128-ECB({uid, verifyType:3})}
+ *       头 coc-aurora: RSA_PKCS1(AES密钥, 前端登录公钥) / coc-aurora-v:2 / coc-en-version:<登录版>
+ *       → data.token = 000_<32hex>
+ *   verifyType 实测穷举（2026-12-02）：1→0110508104、2→登录失败、**3→code=0+token**、18→登录失败。
+ *   → 面板里存一份 autoLogin 模板，此后**永久自动换票**，不需要每天进 App / 抓包。
  *
  * 环境变量（必需）
- *   QD7_ACCOUNTS —— 每项一个账号的「换票 blob」，多个账号用 & 或换行分隔（保序去重）。
- *     抓法（2026-12-01 实测，4 步）：
- *       1. 手机打开「中国移动」App → 进「7日打卡分百万」活动页（dev.coc.10086.cn/coc/web6/dailyLoginEvent）
- *       2. 抓包工具把**会话关键词设成 10086.cn**（别写死某个子路径，否则新活动一条都录不到）
- *       3. 找 POST https://dev.coc.10086.cn/coc/user/loginCheck，复制三个东西：
- *            · 请求体里的 cocEnContent（约 280 字符）
- *            · 请求头 coc-aurora（约 344 字符）
- *            · 请求头 coc-en-version（形如 1486234121417629696）
- *       4. 拼成一行填进面板（可选 label 用于日志/通知里的别名）：
- *          QD7_ACCOUNTS='{"cocEnContent":"…","cocAurora":"…","cocEnVersion":"1486234121417629696","label":"主号"}'
+ *   QD7_ACCOUNTS —— 每项一个账号，多个账号用 & 或换行分隔（保序去重）。两种写法：
  *
- *     可选字段 clockIn —— 想用「重放打卡密文」策略时必须填（见 QD7_CLOCKIN_MODE）：
- *       同一次抓包里找 POST https://dev.coc.10086.cn/coc/activities/prize/clockIn，
- *       复制它的请求体 cocEnContent（约 8895 字符）与请求头 coc-aurora：
- *          "clockIn":{"cocEnContent":"…","cocAurora":"…"}
- *       它内含抓包当天的设备环境信息，**隔日可能失效**；失效时脚本会自动回落到明文策略。
+ *     【推荐】autoLogin 模板（与 QWHD_ACCOUNTS 里的 mint 同构，长期有效）
+ *       {"mint":{…整份 autoLogin 模板…},"label":"主号"}
+ *       取法：抓包（关键词设成 10086.cn）找
+ *         POST client.app.coc.10086.cn/biz-orange/LN/uamonekeylogin/autoLogin
+ *       复制它的**请求体明文**（AES 解密后的 JSON，含 xk / cellNum 等字段，整份照抄）。
+ *       最快的做法：把面板里 QWHD_ACCOUNTS 的 "mint" 整份复制过来（同一账号、同一网关）。
+ *
+ *     【兼容】旧换票 blob（实测约 24 小时失效，仅供过渡）
+ *       {"cocEnContent":"…","cocAurora":"…","cocEnVersion":"1486234121417629696"}
  *
  *     兜底写法 token —— 只含 {"token":"000_…"} 时直接用，不做换票。
  *       30 分钟寿命，仅供本地调试，**不推荐**（每天都得手工更新）。
  *
+ *     判定优先级：mint > cocEnContent > token。
+ *
  * 环境变量（可选，前缀 QD7_）
- *   QD7_CLOCKIN_MODE=auto   auto（默认，有 clockIn blob 先重放再明文）/ plain / replay / off
+ *   QD7_CLOCKIN=1           是否打卡（0 关闭；关闭时只做抽奖）
  *   QD7_DRAW=1              是否抽奖（0 关闭）
  *   QD7_PUSH=1              是否发青龙通知（0 关闭）
  *   QD7_TIMEOUT_MS=15000    单请求超时（毫秒）
@@ -53,20 +55,21 @@
  *   所以不需要靠高频去撞窗口。8:35 是主班，20:35 只是兜底（白天偶发网络/风控失败时补一次）。
  *   状态文件记录当天结论：**当天已打卡 + 抽奖已有结论 → 后续运行零请求、零通知**。
  *
- * 为什么明文接口就能用（2026-12-01 实测，推翻了 2026-11-25 的旧结论）
- *   前端确实用 wheel_bg.wasm 的 roto()/g_dt() 把 clockIn 请求体加密（body {cocEnContent} +
- *   头 coc-aurora），但**后端不验**：
- *     · 明文 templatePrize {activityId,touchCode}          → code=0（抽中谢谢惠顾），成功
- *     · 明文 drawDayNum                                   → code=0，dayRemainNum 真实递减
- *     · 明文 clockIn（缺 deviceToken）                     → code=50「参数不合法,must not be blank」
- *       ⇒ 请求已进业务参数校验层，不是被加密层拦下
- *     · 明文 clockIn（带 deviceToken:"123456"）            → code=10「领取失败！」（当天已打卡的语义）
- *   所以本脚本不需要 wasm、不需要设备指纹：明文 + 可重放密文两条路都留着，`auto` 自己挑。
+ * 为什么打卡改走 templatePrize（2026-12-02 实测，推翻了 12-01 的「明文 clockIn 可用」）
+ *   clockIn 是 WASM 加密闸门：明文无论怎么调都回 code=10「领取失败！」（当天已打卡也是它），
+ *   跑真 wasm 生成的密文也只到 code=50「参数不合法,must not be blank」—— 那条路堵死。
+ *   而 **templatePrize 在打卡 activityId 上执行的就是打卡**，明文可用，
+ *   不需要 deviceToken、不需要 coc-aurora：
+ *     POST /coc/activities/prize/templatePrize
+ *     {"activityId":<打卡活动id>,"touchCode":"P00000001090",
+ *      "jsonExtParam":"{\"touchCode\":\"P00000001090\"}"}
+ *   三重因果验证：调用前 clockInDateList=["20261201"] → 调用后 ["20261202","20261201"]；
+ *   同一请求再调一次 → 1000007034「当日已签到」（幂等回执）；
+ *   换成 V4-V5 活动 id → 1000007074「不符合网龄活动参与条件」（活动维度校验生效）。
  *
  * 打卡判据只认服务端状态（见 spec/error-handling.md「写接口空转」）
- *   打卡是否成功**不看** clockIn 的返回码，而是打完再查一次 consecutiveClockInQuery，
- *   看今天是否真的进了 clockInDateList。返回码只用来解释原因 ——
- *   实测同一天重复打卡会回 code=10「领取失败！」，与「真的失败」在返回码上无法区分。
+ *   打卡是否成功**不看** templatePrize 的返回码，而是打完再查一次 consecutiveClockInQuery，
+ *   看今天是否真的进了 clockInDateList。返回码只用来解释原因。
  */
 
 'use strict';
@@ -87,10 +90,10 @@ const UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/6
 const LOGIN_PATH = '/coc/user/loginCheck';
 const GROWTH_PATH = '/coc/activities/growth/query';
 const CLOCKIN_QUERY_PATH = '/coc/activities/prize/consecutiveClockInQuery';
-const CLOCKIN_PATH = '/coc/activities/prize/clockIn';
 const DRAW_NUM_PATH = '/coc/activities/prize/drawDayNum';
 const TEMPLATE_PRIZE_PATH = '/coc/activities/prize/templatePrize';
 const ORDER_LIST_PATH = '/coc/activities/prize/activityOrderListNew';
+const TASK_PATH = '/coc/activities/task/task';        // 分享任务（完成后 +1 次抽奖）
 
 // 四级渠道编码（= 活动页 URL 的 channelId）。growth/query 缺它会被拒（code=50「四级渠道编码不能为空」）。
 const TOUCH_CODE = 'P00000001090';
@@ -99,13 +102,58 @@ const TOUCH_CODE = 'P00000001090';
 const ACT_NON_V45 = '2125483965567111168';   // 网龄 V0-V3 的打卡活动
 const ACT_V45 = '2125475757811294208';       // 网龄 V4-V5 的打卡活动
 const ACT_DRAW = '2125485811118845952';      // 天天抽奖活动
+const SHARE_TASK_ID = '2125493622409601024'; // 抽奖页的每日分享任务（完成 +1 次）
 
-// 两个 coc-en-version：登录与打卡各一个（前端硬编码，不要求用户填）
+// 登录（loginCheck）的 coc-en-version：前端硬编码，不要求用户填。
+// 打卡现在也走 templatePrize（明文），**不再需要**打卡专用 en-version 与 deviceToken。
 const LOGIN_EN_VERSION = '1486234121417629696';
-const CLOCKIN_EN_VERSION = '1586234121417629696';
-// 明文打卡的 deviceToken 占位：前端 DEVELOPMENT 分支硬编码 "123456"。
-// 实测（2026-12-01）不带它 → code=50「参数不合法,must not be blank」；带上才进业务层。
-const PLAIN_DEVICE_TOKEN = '123456';
+
+// loginCheck 的凭据来源与校验类型（2026-12-02 穷举实测）：
+//   1 → 0110508104「统一门户认证系统异常」；2 → 10「登录失败」；**3 → code=0 + User-Token**；18 → 10「登录失败」。
+// 因此现签后用 uid + verifyType=3（贴近前端 appLogin 分支的语义）。
+const LOGIN_VERIFY_TYPE = 3;
+// 前端登录用的 RSA 公钥（从主 bundle 抠出）。只用于把本轮随机的 AES 密钥交给服务端，
+// 不是账号凭证 —— 所有客户端都一样，可以硬编码在脚本里。
+const LOGIN_PUB_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA0a66eNBd/ioaGnEM2AV+ctQX8VYt6dszzI8zOv26Kc1A7ex/cu/txmbB6WrU5ARoTeS0gk3KS21e/xP1BR1FUqL/+YJ4v8gpFY21/2gWuEPVBoHEd34FMpDRuiQkpmrvuuRF+QJQIg5ASEBpwz4n15ltl7Fd4E+NLp/JRJxzNR55ZeVLLFaucWYe8FIvX5BKx8i+sJWZYDoxTbjrBTy2CZDZObT+PxhOBXsCkolsG8Ux+tIAoU+UAVSQ0qT62z/sHPVPngHAqmLP/sF3IM6Mrub7BqhwJe3rvddqrw+Q2Jg8upZ/oUlZvXtQZCxJXtg0eJVdKTmnE6hD+/M99ukEoQIDAQAB';
+
+// ---- App 网关「现签会话」（client.app.coc.10086.cn / autoLogin）-----------------------
+// 与 zgyd/qwhd.js 完全同构（2026-11-23 本地逐字节复现成功，之后每日运行验证）。
+// ⚠️ 单脚本自包含（spec/directory-structure.md）：代码是**复制**进来的，不 require qwhd.js。
+//
+// autoLogin 不校验 cookie 里的 JSESSIONID（随机 UUID 也行），靠请求体里的 reqBody.cellNum
+// （App 内 RSA 加密的手机号）+ 网关签名识别用户，返回一张全新的 App 网关会话。
+// 所以只要**一次性**抓到 autoLogin 请求体明文（模板），之后可无限现签，无需再抓包。
+const MINT_URL = 'https://client.app.coc.10086.cn/biz-orange/LN/uamonekeylogin/autoLogin';
+const MINT_PATH = '/biz-orange/LN/uamonekeylogin/autoLogin';
+const MINT_KEY_REQ = Buffer.from('tVkdaRWRY0ZkV1Vr', 'utf8');      // 请求体 AES-128-CBC
+const MINT_KEY_RESP = Buffer.from('RYV0hCV1lV25KYVJ', 'utf8');     // 响应体 AES-128-CBC
+const MINT_IV = Buffer.from('VjFSQ1ZtVkQxRTlQ', 'utf8');           // 请求/响应共用的 IV
+const MINT_TOK_KEY = Buffer.from('bAIgvwAuA4tbDr9d', 'utf8');      // x-token 的 AES key
+const MINT_TOK_IV = Buffer.from('9791027341711819', 'utf8');       // x-token 的 IV
+const MINT_UA = 'ChinaMobile/12.5.7 (iPhone; iOS 27.0.1; Scale/3.00)';
+// 限频/风控：autoLogin 本质就是一次「App 一键登录」
+const MINT_MIN_INTERVAL_SEC = 600;
+const MINT_MAX_PER_DAY = 3;
+// 233031 = 同号 1 分钟内重复现签；214100 = 请求疑似存在风险；214103 = 登录过于频繁（需人脸，可能连带封 App）
+const MINT_RISK_SILENCE_SEC = { '233031': 600, '214100': 7200, '214103': 86400 };
+// 下面两个码**不是**风控、也**不是**模板过期（zgyd/sanri.js + qwhd.js 2026-11-25/26 实测）：
+//   213245 = 一键登录旧通道临时不可用（在 App 内正常做一次账号登录后即恢复；重抓模板没用）
+//   110001 = 运营商网络/设备绑定（容器出口做不到）
+// 它们属外部依赖问题：不判账号失败、不进 errors、不改退出码；
+// 文案里不得出现「已失效 / 重新登录 / 过期」，否则会灌进失效提醒 Bot。
+const MINT_CLOSED_CODES = new Set(['213245']);
+const MINT_NETWORK_CODES = new Set(['110001']);
+const MINT_EXTERNAL_HINT = {
+  '213245': '一键登录通道临时不可用（非模板问题，重抓模板无用）',
+  '110001': '运营商网络/设备绑定拒绝（容器出口做不到，需手机蜂窝网络）',
+};
+const MINT_EXTERNAL_HOWTO = '下一步: 在手机「中国移动」App 里正常打开一次并完成账号登录，'
+  + '通道恢复后下一轮会自动打卡（模板无需重抓）';
+// 瞬时故障（网关 5xx / 空响应 / 连接断）：既不是凭证问题也不是模板问题，重试即可恢复。
+// 「没拿到 cookie」不是「凭证无效」的证据 —— 分类必须看服务端明确给出的拒绝码（见 spec/error-handling.md）。
+const MINT_TRANSIENT_RETRY_SEC = [3, 8];   // 失败后重试间隔：共 3 次尝试
+const MINT_TRANSIENT_HOWTO = '下一步: 无需操作，通信网关瞬时故障，下一轮（每天 08:35 / 20:35）会自动重试（模板无需重抓）';
+const MINT_THROTTLE_HOWTO = '下一步: 无需操作，本轮按限频静默跳过，下一轮会自动重试（模板无需重抓）';
 
 const DAILY_DRAW_LIMIT = 2;
 const DEFAULT_TIMEOUT_MS = 15000;
@@ -115,15 +163,19 @@ const DEFAULT_DRAW_GAP_MS = 800;   // 同一账号连续抽奖之间
 const NO_PRIZE_SKU = '999999999999';   // 「谢谢惠顾」的 skuCode（主 bundle prizes 表实测）
 const WEEK_TARGET_DAYS = 7;
 
-// 业务码表（来源：2026-12-01 实测 + 主 bundle 的 usePrizeRedemption chunk）
+// 业务码表（来源：2026-12-01/02 实测 + 主 bundle 的 usePrizeRedemption chunk）
 const CODE_OK = '0';
 // 前端把这两个码也当「今日已打卡」（usePrizeRedemption 的 submitDailyLoginCheckIn 判定）
-const CODE_CLOCKIN_DONE = new Set(['0', '1000007038', '1000006006']);
+const CODE_CLOCKIN_OK = new Set(['0', '1000007038', '1000006006']);
 const CODE_CRED = new Set(['40', '0110508104', '0130103113']);   // 无权限 / 统一门户异常 / 登录失败
 const CODE_PARAM = new Set(['50']);                              // 参数不合法
-const CODE_BUG = new Set(['300']);                               // RSA 解密失败：我们不该带 coc-aurora
+const CODE_BUG = new Set(['300']);                               // RSA 解密 AES 密钥失败：我们的 coc-aurora 不对
 const CODE_EXTERNAL = new Set(['203']);                          // 活动太火爆：外部限流
-const CODE_DRAW_DONE = new Set(['1000007041']);                   // 当日已无参与机会
+const CODE_DRAW_DONE = new Set(['1000007041']);                  // 当日已无参与机会
+// 2026-12-02 实测：templatePrize 在打卡 activityId 上是幂等的，今天已打过就回这个（不是故障）
+const CODE_ALREADY_SIGNED = new Set(['1000007034']);
+// 2026-12-02 实测：换成 V4-V5 活动 id 打 V0-V3 账号会回这个（活动维度校验生效）
+const CODE_NOT_ELIGIBLE = new Set(['1000007074']);
 
 // 下游 Node-RED 分流关键词（与 .trellis/spec/qinglong/logging-and-notify.md 一致）
 const ALERT_KEYWORDS = '已失效,无效用户,失效,cookie失效,ck失效,登录失效,账号失效,账号过期,重新登录,发生异常,invalid,expired';
@@ -152,10 +204,11 @@ class Qd7Error extends Error {
 
 // 需要脱敏的键。凭证在服务端响应里分别叫 token（loginCheck 的 data.token）、
 // cocEnContent（加密请求体）、cocAurora / coc-aurora（加密头）—— 三种形态都要盖住。
+// 现签模板里的 xk（80 hex 签名盐）与 cellNum（App 内 RSA 加密的手机号）同样是凭证，一并列入。
 // ⚠️ `User-Token` 与 `token` 是**子串重叠**的（这是预期的，见 logging-and-notify.md）：
 //    单删 `User-Token` 不会让自检转红，因为 `token` 仍能匹配 `User-Token=…` 的后半段；
 //    真正守住这条的是「裸 000_<32hex> 清洗」那条断言（删掉它自检必红）。三层纵深防御都在。
-const SECRET_KEYS = ['User-Token', 'cocEnContent', 'cocAurora', 'coc-aurora', 'token', 'cookie', 'authorization'];
+const SECRET_KEYS = ['User-Token', 'cocEnContent', 'cocAurora', 'coc-aurora', 'xk', 'cellNum', 'token', 'cookie', 'authorization'];
 // 既盖 `k=v` / `k: v`，也盖 JSON 的 `"k":"v"`（形态盲区实证见 logging-and-notify.md）
 const SECRET_RE = new RegExp(
   `(["']?)(?:${SECRET_KEYS.join('|')})\\1\\s*[:=]\\s*["']?[^"',}\\s]+`, 'gi');
@@ -168,6 +221,8 @@ function redactLog(text) {
   });
   // 没有 key 名的裸凭证（服务端偶尔只回一段 token，或我们自己拼日志时漏了 key）
   out = out.replace(/000_[0-9a-f]{32}/gi, '000_[redacted]');
+  // App 网关会话里的 UID（mhrz<hex>）：拿它可以顶掉别的会话，不能明文进日志
+  out = out.replace(/mhrz[0-9a-f]{8,}/gi, 'mhrz[redacted]');
   out = out.replace(/[0-9a-f]{64,}/gi, '[redacted-hex]');
   return out;
 }
@@ -268,24 +323,26 @@ function findSetCookie(setCookies, name) {
 
 const MSG_MISSING = [
   '❌ 未配置环境变量 QD7_ACCOUNTS',
-  '请按下面步骤取一份「换票 blob」填进面板（抓一次即可长期自动换票）:',
+  '请填一份「autoLogin 模板」（与 QWHD_ACCOUNTS 里的 mint 同构；抓一次即可长期自动换票）:',
   '  1. 手机打开「中国移动」App → 进「7日打卡分百万」活动页',
   '     (https://dev.coc.10086.cn/coc/web6/dailyLoginEvent/index)',
   '  2. 抓包工具里把会话关键词设成 10086.cn',
-  '  3. 找 POST https://dev.coc.10086.cn/coc/user/loginCheck，复制：',
-  '       · 请求体里的 cocEnContent',
-  '       · 请求头 coc-aurora',
-  '       · 请求头 coc-en-version（形如 1486234121417629696）',
+  '  3. 找 POST client.app.coc.10086.cn/biz-orange/LN/uamonekeylogin/autoLogin',
+  '     复制它的**请求体明文**（AES 解密后的 JSON，含 xk / cellNum 等字段，整份照抄）',
   '  4. 面板里新建环境变量:',
-  '       QD7_ACCOUNTS=\'{"cocEnContent":"…","cocAurora":"…","cocEnVersion":"1486234121417629696","label":"主号"}\'',
-  '     多账号用 & 或换行分隔；想用重放打卡密文时再补 "clockIn":{"cocEnContent":"…","cocAurora":"…"}',
+  '       QD7_ACCOUNTS=\'{"mint":{…整份 autoLogin 模板…},"label":"主号"}\'',
+  '     多账号用 & 或换行分隔（保序去重）。最快的做法：把面板里 QWHD_ACCOUNTS 的 "mint" 整份复制过来',
+  '  旧格式（实测约 24 小时后不可用，仅供过渡）仍兼容:',
+  '       QD7_ACCOUNTS=\'{"cocEnContent":"…","cocAurora":"…","label":"主号"}\'',
 ].join('\n');
 
-const REFETCH_HOWTO = [
-  '   👉 重新抓一次换票 blob（抓包关键词写 10086.cn）:',
-  '      1. 手机打开「中国移动」App → 进「7日打卡分百万」活动页（刷新一次）',
-  '      2. 找 POST https://dev.coc.10086.cn/coc/user/loginCheck',
-  '      3. 复制请求体 cocEnContent、请求头 coc-aurora 与 coc-en-version，整段替换 QD7_ACCOUNTS 里对应账号',
+// 凭证类失败时给的人工处理步骤。必须覆盖「已失效」「重新登录」两个分流关键词（进失效提醒 Bot），
+// 但**不再**说「重新抓换票 blob」——blob 已不是推荐配置（现签模板才是）。
+const MINT_HOWTO = [
+  '   👉 处理步骤:',
+  '      1. 手机「中国移动」App 里正常完成一次账号登录（验证账号还能不能一键登录）',
+  '      2. 抓包（会话关键词 10086.cn）找 POST client.app.coc.10086.cn/biz-orange/LN/uamonekeylogin/autoLogin',
+  '      3. 复制它的请求体明文（AES 解密后的 JSON），整份替换 QD7_ACCOUNTS 里该账号的 "mint"',
 ];
 
 function splitAccounts(raw) {
@@ -295,10 +352,18 @@ function splitAccounts(raw) {
     .filter(Boolean);
 }
 
-// 账号指纹：blob 的哈希前 12 位。用途只有两个：
+// 账号指纹：凭证材料的哈希前 12 位。用途只有两个：
 //   ① 多账号保序去重的键 ② 状态文件的键（不落任何明文凭证）
 function fingerprint(material) {
   return crypto.createHash('sha256').update(String(material), 'utf8').digest('hex').slice(0, 12);
+}
+
+// 每项账号的凭据来源，按 design 约定的优先级：mint（现签）> cocEnContent（旧 blob）> token
+function accountSource(obj) {
+  if (obj.mint && typeof obj.mint === 'object' && !Array.isArray(obj.mint)) return 'mint';
+  if (str(obj.cocEnContent)) return 'blob';
+  if (str(obj.token)) return 'token';
+  return '';
 }
 
 function parseAccounts(raw) {
@@ -325,43 +390,51 @@ function parseAccounts(raw) {
       return;
     }
 
+    // mint 模板（推荐）：必须有 xk，否则签名算不出来（现签必然失败）
+    let mint = null;
+    if (obj.mint !== undefined && obj.mint !== null) {
+      if (typeof obj.mint !== 'object' || Array.isArray(obj.mint)) {
+        problems.push(`QD7_ACCOUNTS[${index}] 的 mint 必须是一个 JSON 对象（autoLogin 模板）`);
+        return;
+      }
+      if (!str(obj.mint.xk)) {
+        problems.push(`QD7_ACCOUNTS[${index}] 的 mint 缺少 xk 字段（autoLogin 模板不完整，现签签名算不出来）`);
+        return;
+      }
+      // reqBody.cellNum 是 App 内 RSA 加密的手机号 —— 服务端靠它认人。
+      // 缺了它不能怪局部失败：那会真的发一次 autoLogin（白吃当天 3 次额度、还可能碰风控），
+      // 所以与 qwhd 用同一道本地校验（spec/qwhd-signin.md §5.2）。
+      if (!obj.mint.reqBody || typeof obj.mint.reqBody !== 'object' || !str(obj.mint.reqBody.cellNum)) {
+        problems.push(`QD7_ACCOUNTS[${index}] 的 mint 缺少 reqBody.cellNum（App 内 RSA 加密的手机号，缺了服务端认不出账号）`);
+        return;
+      }
+      mint = obj.mint;
+    }
+
     const cocEnContent = str(obj.cocEnContent);
     const cocAurora = str(obj.cocAurora);
     const token = str(obj.token);
-    if (!token && !cocEnContent) {
-      problems.push(`QD7_ACCOUNTS[${index}] 既没有 cocEnContent，也没有 token`);
+    const source = accountSource(obj);
+    if (!source) {
+      problems.push(`QD7_ACCOUNTS[${index}] 既没有 mint 模板，也没有 cocEnContent，也没有 token`);
       return;
     }
-    if (cocEnContent && !cocAurora) {
+    if (!mint && cocEnContent && !cocAurora) {
       problems.push(`QD7_ACCOUNTS[${index}] 有 cocEnContent 但缺 cocAurora（登录请求头，缺了必然被拒）`);
       return;
     }
 
-    let clockIn = null;
-    if (obj.clockIn !== undefined && obj.clockIn !== null) {
-      if (typeof obj.clockIn !== 'object' || Array.isArray(obj.clockIn)) {
-        problems.push(`QD7_ACCOUNTS[${index}] 的 clockIn 必须是对象`);
-        return;
-      }
-      const ciBody = str(obj.clockIn.cocEnContent);
-      const ciAurora = str(obj.clockIn.cocAurora);
-      if (!ciBody || !ciAurora) {
-        problems.push(`QD7_ACCOUNTS[${index}] 的 clockIn 需要同时有 cocEnContent 与 cocAurora`);
-        return;
-      }
-      clockIn = { cocEnContent: ciBody, cocAurora: ciAurora };
-    }
-
-    const fp = fingerprint(cocEnContent || token);
+    const fp = fingerprint(mint ? JSON.stringify(mint) : (cocEnContent || token));
     if (seen.has(fp)) return; // 保序去重
     seen.add(fp);
     accounts.push({
       fp,
       label: str(obj.label),
+      source,
+      mint,
       cocEnContent,
       cocAurora,
       cocEnVersion: str(obj.cocEnVersion, LOGIN_EN_VERSION),
-      clockIn,
       token,
       // 仅 token 兜底模式下才用得到（正常账号这两个值由 loginCheck 响应给出）
       provinceCode: str(obj.provinceCode),
@@ -374,10 +447,9 @@ function parseAccounts(raw) {
 
 function resolveConfig(env = process.env) {
   const stateDir = fs.existsSync('/ql/data/config') ? '/ql/data/config' : __dirname;
-  const mode = String(str(env.QD7_CLOCKIN_MODE, 'auto')).trim().toLowerCase();
   return {
     raw: str(env.QD7_ACCOUNTS),
-    clockInMode: ['auto', 'plain', 'replay', 'off'].includes(mode) ? mode : 'auto',
+    clockIn: String(env.QD7_CLOCKIN ?? '1') !== '0',
     draw: String(env.QD7_DRAW ?? '1') !== '0',
     push: String(env.QD7_PUSH ?? '1') !== '0',
     timeoutMs: Math.max(3000, num(env.QD7_TIMEOUT_MS, DEFAULT_TIMEOUT_MS)),
@@ -392,9 +464,15 @@ function resolveConfig(env = process.env) {
 /* 业务码分类（纯函数，便于自检）                                        */
 /* ------------------------------------------------------------------ */
 
-// 打卡返回码：0 / 1000007038 / 1000006006 都算「已打卡」（前端同一套判定）
+// 打卡返回码（templatePrize @ 打卡活动）：
+//   0 / 1000007038 / 1000006006 = 前端同一套「已打卡」判定
+//   1000007034 = 当日已签到（2026-12-02 实测的幂等回执）
+//   1000007074 = 不符合网龄活动参与条件（换活动/等级才能解决）
 function classifyClockInCode(code) {
-  return CODE_CLOCKIN_DONE.has(String(code ?? '').trim()) ? 'ok' : 'business';
+  const c = String(code ?? '').trim();
+  if (CODE_CLOCKIN_OK.has(c)) return 'ok';
+  if (CODE_ALREADY_SIGNED.has(c)) return 'done';
+  return 'business';
 }
 
 function classifyApiCode(code) {
@@ -405,6 +483,7 @@ function classifyApiCode(code) {
   if (CODE_CRED.has(c)) return 'cred';
   if (CODE_PARAM.has(c)) return 'param';
   if (CODE_EXTERNAL.has(c)) return 'external';
+  if (CODE_ALREADY_SIGNED.has(c)) return 'done';
   if (CODE_DRAW_DONE.has(c)) return 'done';
   return 'business';
 }
@@ -432,6 +511,21 @@ function isNoPrize(skuCode) {
   return String(skuCode ?? '').trim() === NO_PRIZE_SKU;
 }
 
+// 现签相关的“外部依赖”错误类型：都不该计入异常清单、不改退出码。
+// mint_throttle = 限频/静默；mint_transient = 网关瞬时故障；mint_closed/mint_network = 通道/网络环境问题
+const MINT_EXTERNAL_TYPES = new Set(['mint_throttle', 'mint_transient', 'mint_closed', 'mint_network']);
+function isExternalType(type) {
+  return type === 'network' || type === 'external' || MINT_EXTERNAL_TYPES.has(type);
+}
+
+// 每种外部故障对应的「下一步」。文案均不含失效分流关键词（自检有断言）。
+function mintHowto(type) {
+  if (type === 'mint_throttle') return MINT_THROTTLE_HOWTO;
+  if (type === 'mint_transient') return MINT_TRANSIENT_HOWTO;
+  if (type === 'mint_closed' || type === 'mint_network') return MINT_EXTERNAL_HOWTO;
+  return '';
+}
+
 /* ------------------------------------------------------------------ */
 /* HTTP 层                                                             */
 /* ------------------------------------------------------------------ */
@@ -448,11 +542,14 @@ function baseHeaders(session, cfg) {
 }
 
 // 默认网络层。自检会把 transport 换成必抛桩，保证 --selfcheck 全程离线。
-function httpRequest({ method = 'POST', url, headers, body, timeoutMs }) {
+// secureOptions：client.app.coc.10086.cn 要求 legacy renegotiation，Node 的 fetch(undici) 无法配置
+// （会报 ERR_SSL_UNSAFE_LEGACY_RENEGOTIATION_DISABLED），这里用 node:https 显式放开该开关。
+function httpRequest({ method = 'POST', url, headers, body, timeoutMs, secureOptions }) {
   return new Promise((resolve, reject) => {
     const payload = body === undefined || body === null ? null : Buffer.from(String(body), 'utf8');
     const req = https.request(url, {
       method,
+      ...(secureOptions ? { secureOptions } : {}),
       headers: payload ? { ...headers, 'content-length': payload.length } : { ...headers },
     }, (res) => {
       const chunks = [];
@@ -502,46 +599,243 @@ function credentialError(where, code, message) {
 }
 
 /* ------------------------------------------------------------------ */
-/* [1] 换票：loginCheck 重放 → User-Token                               */
+/* 加密小工具（现签 + 登录用）                                          */
 /* ------------------------------------------------------------------ */
 
-async function mintSession(account, cfg, deps = {}) {
-  if (account.token) {
-    log(`使用配置里的 User-Token（调试用，30 分钟寿命）`);
-    return {
-      token: account.token,
-      provinceCode: account.provinceCode,
-      cityCode: '',
-      maskedMobile: account.maskedMobile,
-      userId: '',
-      source: 'config',
-    };
+const md5hex = (text) => crypto.createHash('md5').update(text, 'utf8').digest('hex');
+
+// autoLogin 请求/响应是 AES-128-CBC（实测逐字节复现通过，见 spec/qwhd-signin.md）
+function aesEncryptB64(key, iv, text) {
+  const c = crypto.createCipheriv('aes-128-cbc', key, iv);
+  return Buffer.concat([c.update(text, 'utf8'), c.final()]).toString('base64');
+}
+
+function aesDecryptB64(key, iv, b64) {
+  const d = crypto.createDecipheriv('aes-128-cbc', key, iv);
+  return Buffer.concat([d.update(Buffer.from(b64, 'base64')), d.final()]).toString('utf8');
+}
+
+// loginCheck 的 cocEnContent 是 AES-128-ECB（无 IV），密钥是 16 字符的 hex 随机串，
+// 该密钥再用前端 RSA 公钥（PKCS#1 v1.5）加密后放进 coc-aurora 头。
+function aesEcbEncryptB64(key, text) {
+  const c = crypto.createCipheriv('aes-128-ecb', Buffer.from(key, 'utf8'), null);
+  return Buffer.concat([c.update(text, 'utf8'), c.final()]).toString('base64');
+}
+
+function aesEcbDecryptB64(key, b64) {
+  const d = crypto.createDecipheriv('aes-128-ecb', Buffer.from(key, 'utf8'), null);
+  return Buffer.concat([d.update(Buffer.from(b64, 'base64')), d.final()]).toString('utf8');
+}
+
+function rsaEncryptB64(pubBase64, text) {
+  const pem = `-----BEGIN PUBLIC KEY-----\n${pubBase64}\n-----END PUBLIC KEY-----`;
+  return crypto.publicEncrypt({
+    key: pem,
+    padding: crypto.constants.RSA_PKCS1_PADDING,
+  }, Buffer.from(text, 'utf8')).toString('base64');
+}
+
+// 从 Set-Cookie 里取 App 网关会话的 UID（形如 mhrz<hex>）。
+// 服务端下发的是 28 位 hex（实测），但仍按「至少 8 位」宽容处理，避免格式微调就全盘失效。
+function extractUid(setCookies) {
+  const raw = findSetCookie(setCookies, 'UID');
+  const uid = String(raw || '').trim();
+  return /^mhrz[0-9a-fA-F]{8,}$/.test(uid) ? uid : '';
+}
+
+/* ------------------------------------------------------------------ */
+/* App 网关现签（autoLogin）                                            */
+/* ------------------------------------------------------------------ */
+
+// 现签状态（按账号指纹存，落在状态文件顶层 state.mint 里）：
+//   count / lastTs 按「北京日期」重置（每日 3 次上限）；blockedUntil 是绝对时间戳，跨日保留（214103 要静默 24h）。
+// day 字段就是重置依据，纯函数、便于自检。
+function mintState(state, key, today = ymdShanghai()) {
+  const holder = state && typeof state === 'object' ? state : {};
+  if (!holder.mint || typeof holder.mint !== 'object') holder.mint = {};
+  let ms = holder.mint[key];
+  if (!ms || typeof ms !== 'object') {
+    ms = holder.mint[key] = { day: today, lastTs: 0, count: 0, blockedUntil: 0, blockedCode: '' };
+  }
+  if (ms.day !== today) {
+    ms.day = today;
+    ms.count = 0;
+    ms.lastTs = 0;
+  }
+  return ms;
+}
+
+// 静默闸门（纯函数，便于自检）：blocked=true 表示仍在静默期内；
+// cleared=true 表示清掉了一条「该码已不再静默」的历史记录。
+function mintBlockGate(ms, now) {
+  if (!(ms.blockedUntil > now)) return { blocked: false, cleared: false };
+  if (MINT_RISK_SILENCE_SEC[ms.blockedCode]) return { blocked: true, cleared: false };
+  const clearedCode = ms.blockedCode;
+  ms.blockedUntil = 0;
+  ms.blockedCode = '';
+  return { blocked: false, cleared: true, clearedCode };
+}
+
+// 现签一张 App 网关会话，返回 { uid, ticket }
+// 三道闸门（对齐 qwhd 实测风控阈值）：最小间隔 600s、每日 3 次、静默码；
+// 瞬时故障就地重试 3 次（3s/8s），全失败则回滚当天配额（假故障不该吃掉次数）。
+async function mintAppSession(account, cfg, deps = {}) {
+  const tpl = account.mint;
+  // 与 parseAccounts 同一道闸：宁可本地报配置问题，也不要白打一次 autoLogin（会吃限额/碰风控）
+  if (!tpl || !str(tpl.xk) || !tpl.reqBody || typeof tpl.reqBody !== 'object' || !str(tpl.reqBody.cellNum)) {
+    throw new Qd7Error('config_missing', '缺少完整的 autoLogin 模板（账号的 mint 需含 xk 与 reqBody.cellNum）');
+  }
+  const today = ymdShanghai();
+  const ms = mintState(deps.state, account.fp, today);
+  const now = Math.floor(Date.now() / 1000);
+  const gate = mintBlockGate(ms, now);
+  if (gate.blocked) {
+    throw new Qd7Error('mint_throttle',
+      `现签静默中（${safeCode(ms.blockedCode)}，剩余 ${Math.ceil((ms.blockedUntil - now) / 60)} 分钟）`);
+  }
+  if (gate.cleared) {
+    log(`状态文件里有一条过期的静默记录（code=${safeCode(gate.clearedCode)}），已自动清除`);
+  }
+  if (now - ms.lastTs < MINT_MIN_INTERVAL_SEC) {
+    throw new Qd7Error('mint_throttle', `距上次现签不足 ${MINT_MIN_INTERVAL_SEC / 60} 分钟，本轮跳过`);
+  }
+  if (ms.count >= MINT_MAX_PER_DAY) {
+    throw new Qd7Error('mint_throttle', `今日现签已达上限 ${MINT_MAX_PER_DAY} 次`);
   }
 
+  const prevLastTs = ms.lastTs;
+  const prevCount = ms.count;
+  ms.count += 1;   // 整轮只计一次（瞬时重试不额外消耗当天配额）
+  let lastFail = '';
+
+  const request = deps.request || transport;
+  const sleepFn = deps.sleep || sleep;
+
+  for (let attempt = 0; attempt <= MINT_TRANSIENT_RETRY_SEC.length; attempt += 1) {
+    if (attempt > 0) {
+      const waitSec = MINT_TRANSIENT_RETRY_SEC[attempt - 1];
+      logWarn(`⚠️ 现签瞬时故障（${lastFail}），${waitSec}s 后重试（第 ${attempt + 1}/${MINT_TRANSIENT_RETRY_SEC.length + 1} 次）`);
+      await sleepFn(waitSec * 1000);
+    }
+
+    const ts = String(Date.now());
+    const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
+    const plain = JSON.stringify(tpl);
+    const body = aesEncryptB64(MINT_KEY_REQ, MINT_IV, plain);
+    const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
+    // xs 签的是**原始明文字节**：JSON.parse 再 stringify 会把 \/ 变成 /，签名立刻对不上
+    const xs = md5hex(`${MINT_URL}_${plain}_Leadeon/SecurityOrganization`);
+    const jsid = crypto.randomUUID();
+    const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
+    ms.lastTs = now;
+
+    let res;
+    try {
+      res = await request({
+        method: 'POST',
+        url: MINT_URL,
+        path: MINT_PATH,
+        timeoutMs: cfg.timeoutMs,
+        // client.app.coc.10086.cn 要求 legacy renegotiation
+        secureOptions: crypto.constants.SSL_OP_LEGACY_SERVER_CONNECT,
+        headers: {
+          'content-type': 'application/Json',
+          'x-qen': '14',            // 漏了直接 403
+          xs,
+          'x-sign': xSign,
+          'x-nonce': nonce,
+          'x-time': ts,
+          'x-token': xToken,
+          'user-agent': MINT_UA,
+          cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
+        },
+        body,
+      });
+    } catch (e) {
+      // 连接级失败也归瞬时（与「没拿到 cookie」同类：都没有服务端拒绝码）
+      lastFail = e && e.code ? String(e.code) : (e && e.message ? String(e.message) : '网络失败');
+      continue;
+    }
+
+    let retCode = '';
+    let retDesc = '';
+    try {
+      const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV,
+        String((res && res.text) || '').replace(/[^A-Za-z0-9+/=]/g, '')));
+      retCode = String(j.retCode || '');
+      retDesc = String(j.retDesc || '');
+    } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
+
+    if (retCode && retCode !== '000000') {
+      // 服务端明确拒绝码：分类是确定的，不重试
+      const silence = MINT_RISK_SILENCE_SEC[retCode];
+      if (silence) {
+        ms.blockedUntil = now + silence;
+        ms.blockedCode = retCode;
+        throw new Qd7Error('mint_throttle',
+          `现签被风控限频（retCode=${retCode}），静默 ${Math.round(silence / 60)} 分钟`);
+      }
+      if (MINT_CLOSED_CODES.has(retCode)) {
+        throw new Qd7Error('mint_closed', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+      }
+      if (MINT_NETWORK_CODES.has(retCode)) {
+        throw new Qd7Error('mint_network', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+      }
+      throw new Qd7Error('credential', `现签失败 retCode=${safeCode(retCode)}(${safeCode(retDesc)})`);
+    }
+
+    const setCookie = ((res && res.setCookies) || []).find((x) => /JSESSIONID=/.test(x)) || '';
+    const uid = extractUid(res && res.setCookies);
+    if (uid) {
+      const ticket = (/(?:^|;\s*)ticketID=([^;]+)/.exec(setCookie) || [])[1] || '?';
+      log(`✅ 现签成功（ticketID=${ticket}，今日第 ${ms.count} 次）`);
+      return { uid, ticket };
+    }
+
+    // 没有会话又没给拒绝码 —— 只可能是网关/网络抖动，重试
+    lastFail = `HTTP ${num(res && res.httpStatus, 0)}${retCode ? `, retCode=${retCode}` : ''}`;
+  }
+
+  // 全部尝试都没成功：回滚限频计数（不是账号问题，不该耗尽当天次数）
+  ms.count = prevCount;
+  ms.lastTs = prevLastTs;
+  throw new Qd7Error('mint_transient', `通信网关暂时不可用（${lastFail}）`);
+}
+
+/* ------------------------------------------------------------------ */
+/* [1] 换票：现签 / 旧 blob 重放 / 配置 token → User-Token              */
+/* ------------------------------------------------------------------ */
+
+// loginCheck 请求体：{uid, verifyType:3}。恰好两个字段；AES 密钥 16 字符（AES-128）。
+function buildLoginCheckBody(uid) {
+  const key = crypto.randomBytes(8).toString('hex');
+  return {
+    key,
+    cocEnContent: aesEcbEncryptB64(key, JSON.stringify({ uid, verifyType: LOGIN_VERIFY_TYPE })),
+  };
+}
+
+async function postLoginCheck(extraHeaders, bodyObj, cfg, deps = {}) {
   const headers = {
     'content-type': 'application/json;charset=UTF-8',
     accept: '*/*',
     origin: ORIGIN,
     referer: cfg.referer || REFERER,
     'user-agent': UA,
-    'coc-aurora': account.cocAurora,
-    'coc-aurora-v': '2',
-    'coc-en-version': account.cocEnVersion || LOGIN_EN_VERSION,
+    'coc-en-version': LOGIN_EN_VERSION,
+    ...extraHeaders,
   };
-  const out = await rawPost(`${ORIGIN}${LOGIN_PATH}`, headers, { cocEnContent: account.cocEnContent },
-    cfg, deps, { path: LOGIN_PATH });
+  const out = await rawPost(`${ORIGIN}${LOGIN_PATH}`, headers, bodyObj, cfg, deps, { path: LOGIN_PATH });
   if (!out.json) {
     throw new Qd7Error('schema_changed', `loginCheck 返回不是 JSON（长度 ${out.text.length}）`);
   }
-
   const code = String(out.json.code ?? '');
-  // loginCheck 的输入只有这一份 blob —— 任何非 0 业务码都只能靠「重抓 blob」解决
-  // （实测：cocEnContent 被截断 / 不带 coc-aurora 都回 code=50「参数不合法」）。
+  // loginCheck 的输入只有「本次凭据」—— 任何非 0 业务码都只能靠用户侧动作解决
+  // （实测：cocEnContent 被截断 / 不带 coc-aurora / uid 不对 都回非 0）。
   // 所以这里不按 50=参数类 分流，统一归凭证类，文案才指向用户该做的动作。
   if (code !== CODE_OK) {
     throw credentialError('loginCheck', code, out.json.message);
   }
-
   const data = (out.json.data && typeof out.json.data === 'object') ? out.json.data : {};
   const token = str(data.token) || findSetCookie(out.setCookies, 'User-Token');
   if (!token) {
@@ -554,8 +848,50 @@ async function mintSession(account, cfg, deps = {}) {
     // maskedMobile 一律以响应为准（前端打卡传的就是它）
     maskedMobile: str(data.maskedMobile),
     userId: str(data.userId),
-    source: 'mint',
   };
+}
+
+// 现签拿到的 UID → loginCheck(verifyType=3) → User-Token
+async function exchangeUidForToken(uid, cfg, deps = {}) {
+  const { key, cocEnContent } = buildLoginCheckBody(uid);
+  return postLoginCheck({
+    'coc-aurora': rsaEncryptB64(LOGIN_PUB_KEY, key),
+    'coc-aurora-v': '2',
+  }, { cocEnContent }, cfg, deps);
+}
+
+async function mintSession(account, cfg, deps = {}) {
+  // 优先级：mint 模板（现签）> 旧 blob 重放 > 配置里的 token
+  if (account.mint) {
+    const { uid } = await mintAppSession(account, cfg, deps);
+    log('🔑 用现签的 UID 换取 User-Token（loginCheck verifyType=3）');
+    return { ...(await exchangeUidForToken(uid, cfg, deps)), source: 'mint' };
+  }
+
+  if (account.cocEnContent) {
+    log('使用配置里的旧换票 blob 重放（实测约 24 小时失效，建议改用 mint 模板）');
+    const session = await postLoginCheck({
+      'coc-aurora': account.cocAurora,
+      'coc-aurora-v': '2',
+      'coc-en-version': account.cocEnVersion || LOGIN_EN_VERSION,
+    }, { cocEnContent: account.cocEnContent }, cfg, deps);
+    return { ...session, source: 'blob' };
+  }
+
+  if (account.token) {
+    log('使用配置里的 User-Token（调试用，30 分钟寿命）');
+    return {
+      token: account.token,
+      provinceCode: account.provinceCode,
+      cityCode: '',
+      maskedMobile: account.maskedMobile,
+      userId: '',
+      source: 'config',
+    };
+  }
+
+  // parseAccounts 已过滤过这种账号，走到这里说明上游漏了校验：显式报配置问题，不造请求
+  throw new Qd7Error('config_missing', '账号既没有 mint 模板，也没有 cocEnContent / token');
 }
 
 /* ------------------------------------------------------------------ */
@@ -599,73 +935,38 @@ async function queryClockIn(session, cfg, activityId, deps = {}) {
 }
 
 /* ------------------------------------------------------------------ */
-/* [4] 打卡：明文 / 重放密文 两条策略                                    */
+/* [4] 打卡：templatePrize（明文，无 WASM / 无 deviceToken）            */
 /* ------------------------------------------------------------------ */
 
-// 本次要按什么顺序尝试。auto：有 clockIn blob 就先重放（内含真实设备环境），失败再明文。
-function buildClockInPlan(account, cfg) {
-  if (cfg.clockInMode === 'off') return [];
-  if (cfg.clockInMode === 'plain') return ['plain'];
-  if (cfg.clockInMode === 'replay') return account.clockIn ? ['replay'] : [];
-  return account.clockIn ? ['replay', 'plain'] : ['plain'];
-}
-
-// 两条策略的请求体与头（实测契约，见文件头「为什么明文接口就能用」）
-function clockInPayload(mode, account, session, activityId) {
-  if (mode === 'replay') {
-    if (!account.clockIn) throw new Qd7Error('config_missing', '缺少 clockIn blob，无法使用重放策略');
-    return {
-      body: { cocEnContent: account.clockIn.cocEnContent },
-      headers: {
-        'coc-aurora': account.clockIn.cocAurora,
-        'coc-aurora-v': '2',
-        'coc-en-version': CLOCKIN_EN_VERSION,
-      },
-    };
-  }
-  // plain：与前端 He({mobile: i.mobile}) 完全一致 —— mobile 传**脱敏串**（服务端认这个）
-  // mobile 优先取换票响应里的 maskedMobile，只有 token 兜底账号才回落到配置值
-  const mobile = session.maskedMobile || account.maskedMobile;
-  const provinceCode = session.provinceCode || account.provinceCode;
+// 打卡请求体（2026-12-02 实测契约，见文件头「为什么打卡改走 templatePrize」）。
+// 恰好 3 个字段：多一个 deviceToken / 少一个 jsonExtParam 都会变成 code=50 或无效打卡。
+function buildClockInBody(activityId) {
   return {
-    body: {
-      lotteryId: activityId,
-      mobile,
-      deviceToken: PLAIN_DEVICE_TOKEN,
-      provinceCode,
-      jsonExtParam: JSON.stringify({ touchCode: TOUCH_CODE }),
-    },
-    headers: {},
+    activityId,
+    touchCode: TOUCH_CODE,
+    jsonExtParam: JSON.stringify({ touchCode: TOUCH_CODE }),
   };
 }
 
-async function submitClockIn(account, session, cfg, activityId, deps = {}) {
-  const plan = buildClockInPlan(account, cfg);
-  const attempts = [];
-  for (const mode of plan) {
-    const payload = clockInPayload(mode, account, session, activityId);
-    let out;
-    try {
-      out = await apiPost(session, cfg, CLOCKIN_PATH, payload.body, deps, payload.headers);
-    } catch (e) {
-      if (e instanceof Qd7Error && e.type === 'network') {
-        attempts.push({ mode, code: 'network', kind: 'network', message: e.message });
-        continue;
-      }
-      throw e;
-    }
-    const code = String(out.json.code ?? '');
-    const kind = classifyApiCode(code);
-    attempts.push({ mode, code, kind, message: str(out.json.message) });
-    log(`${mode} 打卡返回 code=${code}${str(out.json.message) ? `(${str(out.json.message)})` : ''}`);
-    if (kind === 'bug') {
-      // code=300 说明我们主动带了不该带的 coc-aurora，属脚本 bug，不是用户问题
-      throw new Qd7Error('bug', `打卡返回 code=${code}（RSA 解密失败：不该带 coc-aurora 头）`);
-    }
-    if (kind === 'cred') throw credentialError('clockIn', code, out.json.message);
-    if (code === CODE_OK) break;
+// 发一次打卡写请求。**不在这块判成功**：成功只由 verifyClockIn 的服务端状态定稿。
+// 这里只把「明确的凭证类/外部类」抛出去，其余（含幂等码、业务码）写回调处，
+// 让它带着真实的返回码去做复核 —— 与 spec/error-handling.md「写接口空转」一致。
+async function submitClockIn(session, cfg, activityId, deps = {}) {
+  const out = await apiPost(session, cfg, TEMPLATE_PRIZE_PATH, buildClockInBody(activityId), deps);
+  const code = String(out.json.code ?? '');
+  const kind = classifyApiCode(code);
+  log(`打卡(templatePrize) 返回 code=${code}${str(out.json.message) ? `(${str(out.json.message)})` : ''}`);
+  if (kind === 'bug') {
+    // code=300 = 服务端 RSA 解密 AES 密钥失败。打卡走的是**明文** templatePrize（不带 coc-aurora），
+    // 所以它已经不是「头写错」而是脚本/网关异常 —— 属 bug，不是用户能修的东西。
+    throw new Qd7Error('bug', `打卡返回 code=${code}（RSA 解密 AES 密钥失败，本接口不传 coc-aurora）`);
   }
-  return attempts;
+  if (kind === 'cred') throw credentialError('templatePrize(打卡)', code, out.json.message);
+  if (kind === 'external') throw new Qd7Error('external', `打卡被限流(code=${code})`);
+  // 返回给调用方的 kind 用**打卡专属**分类（0/1000007038/1000006006 = ok，1000007034 = done）：
+  // 复核显示今天仍未打卡时，clockInFailureText 要靠它区分「幂等回执」与「真未生效」。
+  // ⚠️ 必须真的走 classifyClockInCode，否则自检里那几条断言测的是一份没人用的函数。
+  return { code, kind: classifyClockInCode(code), message: str(out.json.message) };
 }
 
 // 打卡是否真的生效：只认服务端状态（clockInDateList 里有没有今天）
@@ -679,8 +980,16 @@ async function verifyClockIn(session, cfg, activityId, today, deps = {}) {
   }
 }
 
-function describeAttempts(attempts) {
-  return attempts.map((a) => `${a.mode}=${safeCode(a.code)}`).join(' / ') || '无';
+// 复核显示今天仍未打卡时，把服务端返回码翻译成可行动文案
+function clockInFailureText(attempt) {
+  const code = safeCode(attempt && attempt.code);
+  if (attempt && CODE_NOT_ELIGIBLE.has(String(attempt.code ?? ''))) {
+    return `打卡被拒(code=${code})：不符合网龄活动参与条件，请确认该账号的网龄等级（V4-V5 走另一套活动）`;
+  }
+  if (attempt && attempt.kind === 'done') {
+    return `打卡提示(code=${code})为「当日已签到」，但复核仍显示今天未打卡，服务端状态不一致`;
+  }
+  return `打卡未生效（code=${code}），服务端仍显示今天未打卡`;
 }
 
 /* ------------------------------------------------------------------ */
@@ -698,12 +1007,53 @@ async function queryDrawNum(session, cfg, deps = {}) {
   const data = (out.json.data && typeof out.json.data === 'object') ? out.json.data : {};
   const remain = numOrNull(data.dayRemainNum);
   if (remain === null) throw new Qd7Error('schema_changed', 'drawDayNum 缺少 dayRemainNum');
-  return { remain, monthRemain: numOrNull(data.monthRemainNum) };
+  // shareTaskDone：今天还没做分享任务时为 false（字符串 'false' 也一并认）
+  const rawShare = data.shareTaskDone;
+  const shareTaskDone = rawShare === true || rawShare === 'true' ? true
+    : rawShare === false || rawShare === 'false' ? false
+      : null;
+  return { remain, monthRemain: numOrNull(data.monthRemainNum), shareTaskDone };
+}
+
+// 每日分享任务（做完 +1 次抽奖）。失败**不得**影响主流程：只记 ⚠️，照旧按现有次数抽。
+async function completeShareTask(session, cfg, deps = {}) {
+  const out = await apiPost(session, cfg, TASK_PATH, {
+    activityId: ACT_DRAW,
+    taskId: SHARE_TASK_ID,
+    extParam: { touchCode: TOUCH_CODE },
+  }, deps);
+  const code = String(out.json.code ?? '');
+  if (code !== CODE_OK) {
+    return { ok: false, code, kind: classifyApiCode(code), message: str(out.json.message) };
+  }
+  return { ok: true, code, kind: 'ok', message: str(out.json.message) };
 }
 
 async function runDraws(session, cfg, deps = {}) {
   const sleepFn = deps.sleep || sleep;
-  const { remain } = await queryDrawNum(session, cfg, deps);
+  const warnings = [];
+  let { remain, shareTaskDone } = await queryDrawNum(session, cfg, deps);
+
+  // 服务端明确说分享任务还没做 → 补一次，然后**重查**真实剩余次数（不自己 +1，以服务端为准）
+  if (shareTaskDone === false) {
+    try {
+      const share = await completeShareTask(session, cfg, deps);
+      if (share.ok) {
+        const after = await queryDrawNum(session, cfg, deps);
+        log(`分享任务已完成，抽奖次数 ${remain} → ${after.remain}`);
+        remain = after.remain;
+      } else {
+        const msg = `分享任务未完成(code=${safeCode(share.code)})，本次按现有次数抽奖`;
+        warnings.push(msg);
+        logWarn(`⚠️ ${msg}`);
+      }
+    } catch (e) {
+      const safe = noticeSafe(e && e.message ? e.message : String(e));
+      warnings.push(`分享任务请求失败，本次按现有次数抽奖`);
+      logWarn(`⚠️ 分享任务请求失败（${safe}），本次按现有次数抽奖`);
+    }
+  }
+
   const count = decideDrawCount(remain, cfg.maxDraws);
   const prizes = [];
   let done = count === 0;   // 剩余为 0 → 今天已有结论（已抽完）
@@ -739,7 +1089,7 @@ async function runDraws(session, cfg, deps = {}) {
   }
 
   if (count > 0 && prizes.length === count) done = true;
-  return { remain, count, prizes, done };
+  return { remain, count, prizes, done, warnings };
 }
 
 async function queryOrders(session, cfg, activityIds, deps = {}) {
@@ -811,21 +1161,32 @@ async function runAccount(account, index, cfg, deps = {}) {
   log(`—— ${tag} 开始（fp=${account.fp}）`);
   const today = ymdShanghai();
 
-  // [1] 换票
+  // [1] 换票（mint 现签 > 旧 blob 重放 > 配置 token）
   let session;
   try {
     session = await mintSession(account, cfg, deps);
   } catch (e) {
     if (e instanceof Qd7Error && e.type === 'credential') {
       logErr(`${tag} ❌ 换票失败: ${e.message}`);
-      reporter.invalid.push(`${tag} 换票 blob 已失效`);
-      reporter.lines.push('❌ 换票失败(loginCheck 拒绝了这份 blob)');
+      reporter.invalid.push(`${tag} 换票失败`);
+      reporter.lines.push(`❌ 换票失败（${noticeSafe(e.message)}）`);
       return reporter;
     }
-    if (e instanceof Qd7Error && e.type === 'network') {
+    // mint_throttle / mint_transient / mint_closed / mint_network / network
+    // 全是外部依赖问题：不进 errors（不改退出码）、不推失效提醒 Bot
+    if (e instanceof Qd7Error && isExternalType(e.type)) {
       logWarn(`${tag} ⚠️ 换票未完成: ${e.message}`);
       reporter.external.push(noticeSafe(e.message));
       reporter.lines.push(`⚠️ 换票未完成: ${noticeSafe(e.message)}`);
+      const howto = mintHowto(e.type);
+      if (howto) reporter.lines.push(`   ${howto}`);
+      return reporter;
+    }
+    // config_missing：单账号配置不完整不能拖垮整轮（其它账号仍要跑完）
+    if (e instanceof Qd7Error && e.type === 'config_missing') {
+      logErr(`${tag} ❌ ${e.message}`);
+      reporter.errors.push(noticeSafe(e.message));
+      reporter.lines.push(`❌ ${noticeSafe(e.message)}`);
       return reporter;
     }
     throw e;
@@ -859,64 +1220,45 @@ async function runAccount(account, index, cfg, deps = {}) {
       reporter.signedDays = before.days;
       log(`${tag} ✅ 今日已打卡（第 ${before.days} 天 / 共 ${WEEK_TARGET_DAYS} 天），本轮不发写请求`);
       reporter.lines.push(`✅ 今日已打卡（第 ${before.days} 天 / 共 ${WEEK_TARGET_DAYS} 天，无需操作）`);
+    } else if (!cfg.clockIn) {
+      // 用户显式关掉了打卡（QD7_CLOCKIN=0）：这是「跳过」，不是失败
+      reporter.skippedClockIn = true;
+      reporter.warnings.push('已按 QD7_CLOCKIN=0 跳过打卡');
+      reporter.lines.push('⏭️ 已按 QD7_CLOCKIN=0 跳过打卡');
     } else {
-      // [4] 打卡
-      const plan = buildClockInPlan(account, cfg);
-      if (!plan.length) {
-        if (cfg.clockInMode === 'off') {
-          // 用户显式关掉了打卡（QD7_CLOCKIN_MODE=off）：这是「跳过」，不是失败
-          reporter.skippedClockIn = true;
-          reporter.warnings.push('已按 QD7_CLOCKIN_MODE 跳过打卡');
-          reporter.lines.push('⏭️ 已按 QD7_CLOCKIN_MODE 跳过打卡');
+      // [4] 打卡：templatePrize（明文，无 WASM / 无 deviceToken）
+      const attempt = await submitClockIn(session, cfg, activityId, deps);
+      const codeText = `code=${safeCode(attempt.code)}${attempt.kind === 'done' ? '(当日已签到)' : ''}`;
+
+      // [5] 复核：只认服务端状态
+      const verify = await verifyClockIn(session, cfg, activityId, today, deps);
+      if (verify.signed === true) {
+        reporter.signed = true;
+        reporter.signedDays = verify.days;
+        log(`${tag} ✅ 打卡生效（返回码 ${codeText}，复核第 ${verify.days} 天）`);
+        reporter.lines.push(`✅ 今日打卡成功（第 ${verify.days} 天 / 共 ${WEEK_TARGET_DAYS} 天；返回码 ${codeText}）`);
+        if (attempt.kind === 'ok') {
+          reporter.lines.push('🎁 打卡奖励已随打卡下发（服务端未回具体券名）');
+        }
+      } else if (verify.signed === null) {
+        // 复核查询本身失败：**不**把「返回成功」当成功（写接口空转的反模式）。
+        // 只如实报告未确认；下一轮 cron 会先查状态，真签上了就零写请求跳过。
+        // ⚠️ 必须让 ok=false（unverified），否则「未确认」会被静默当成成功。
+        reporter.unverified = true;
+        const vErr = verify.error;
+        const vType = vErr instanceof Qd7Error ? vErr.type : 'business';
+        const vSafe = noticeSafe(vErr && vErr.message ? vErr.message : String(vErr));
+        if (vType === 'network') {
+          // 外部服务故障（超时/DNS/TLS）：只记提示 + 进度，不进异常清单、不改退出码
+          // （spec/error-handling.md「外部服务故障不该污染退出码」）
+          reporter.external.push(`打卡复核查询未完成: ${vSafe}`);
+          reporter.lines.push('⚠️ 打卡请求已发出，但复核查询未完成（网络问题，非配置问题），下一轮会自动复核');
         } else {
-          // 指定了 replay 却没配 clockIn blob：这是**配置不全**，不是「跳过」。
-          // 旧实现把它当 skipped 处理（ok=true），用户会收到「成功」而实际一次都没打
-          // —— 与 spec/error-handling.md「写接口空转」同一个病。
-          const msg = `QD7_CLOCKIN_MODE=${cfg.clockInMode} 但该账号没有 clockIn blob`
-            + '（请按文件头注释重抓一次打卡请求，或改成 QD7_CLOCKIN_MODE=auto）';
-          reporter.errors.push(noticeSafe(msg));
-          reporter.lines.push(`❌ ${noticeSafe(msg)}`);
-          logErr(`${tag} ❌ ${msg}`);
+          reporter.warnings.push('打卡请求已发出但复核查询失败，未能二次确认（下一轮会自动复核）');
+          reporter.lines.push('⚠️ 打卡请求已发出，但复核查询失败，未能确认是否生效');
         }
       } else {
-        log(`${tag} 今日未打卡，按 ${plan.join('→')} 策略尝试`);
-        const attempts = await submitClockIn(account, session, cfg, activityId, deps);
-        const allNetwork = attempts.length > 0 && attempts.every((a) => a.kind === 'network');
-        if (allNetwork) {
-          throw new Qd7Error('network', `打卡请求全部网络失败（${describeAttempts(attempts)}）`);
-        }
-
-        // [5] 复核：只认服务端状态
-        const verify = await verifyClockIn(session, cfg, activityId, today, deps);
-        const codes = describeAttempts(attempts);
-        if (verify.signed === true) {
-          reporter.signed = true;
-          reporter.signedDays = verify.days;
-          log(`${tag} ✅ 打卡生效（返回码 ${codes}，复核第 ${verify.days} 天）`);
-          reporter.lines.push(`✅ 今日打卡成功（第 ${verify.days} 天 / 共 ${WEEK_TARGET_DAYS} 天；返回码 ${codes}）`);
-          if (attempts.some((a) => classifyClockInCode(a.code) === 'ok')) {
-            reporter.lines.push(`🎁 打卡奖励已随打卡下发（服务端未回具体券名）`);
-          }
-        } else if (verify.signed === null) {
-          // 复核查询本身失败：**不**把「返回成功」当成功（写接口空转的反模式）。
-          // 只如实报告未确认；下一轮 cron 会先查状态，真签上了就零写请求跳过。
-          // ⚠️ 必须让 ok=false（unverified），否则「未确认」会被静默当成成功。
-          reporter.unverified = true;
-          const vErr = verify.error;
-          const vType = vErr instanceof Qd7Error ? vErr.type : 'business';
-          const vSafe = noticeSafe(vErr && vErr.message ? vErr.message : String(vErr));
-          if (vType === 'network') {
-            // 外部服务故障（超时/DNS/TLS）：只记提示 + 进度，不进异常清单、不改退出码
-            // （spec/error-handling.md「外部服务故障不该污染退出码」）
-            reporter.external.push(`打卡复核查询未完成: ${vSafe}`);
-            reporter.lines.push('⚠️ 打卡请求已发出，但复核查询未完成（网络问题，非配置问题），下一轮会自动复核');
-          } else {
-            reporter.warnings.push('打卡请求已发出但复核查询失败，未能二次确认（下一轮会自动复核）');
-            reporter.lines.push('⚠️ 打卡请求已发出，但复核查询失败，未能确认是否生效');
-          }
-        } else {
-          throw new Qd7Error('business', `打卡未生效（返回码 ${codes}），服务端仍显示今天未打卡`);
-        }
+        throw new Qd7Error('business', clockInFailureText(attempt));
       }
     }
 
@@ -929,6 +1271,7 @@ async function runAccount(account, index, cfg, deps = {}) {
         const draws = await runDraws(session, cfg, deps);
         reporter.draws = draws.prizes.length;
         reporter.drawDone = draws.done;
+        for (const w of draws.warnings || []) reporter.warnings.push(w);
         let orders = null;
         try {
           orders = await queryOrders(session, cfg, [activityId, ACT_DRAW], deps);
@@ -966,13 +1309,16 @@ async function runAccount(account, index, cfg, deps = {}) {
       && reporter.unverified === false;
   } catch (e) {
     if (e instanceof Qd7Error && e.type === 'credential') {
-      logErr(`${tag} ❌ 会话已失效: ${e.message}`);
-      reporter.invalid.push(`${tag} 会话已失效`);
-      reporter.lines.push('❌ 会话已失效(需要重新换票)');
-    } else if (e instanceof Qd7Error && (e.type === 'network' || e.type === 'external')) {
+      logErr(`${tag} ❌ 登录态已失效: ${e.message}`);
+      reporter.invalid.push(`${tag} 登录态已失效`);
+      // 30 分钟寿命的 User-Token 中途过期也会走到这里：下一轮会自动现签重试
+      reporter.lines.push('❌ 登录态已失效（会话 30 分钟有效，下一轮会自动现签重试）');
+    } else if (e instanceof Qd7Error && isExternalType(e.type)) {
       logWarn(`${tag} ⚠️ ${e.message}`);
       reporter.external.push(noticeSafe(e.message));
       reporter.lines.push(`⚠️ ${noticeSafe(e.message)}`);
+      const howto = mintHowto(e.type);
+      if (howto) reporter.lines.push(`   ${howto}`);
     } else {
       const safe = noticeSafe(e && e.message ? e.message : String(e));
       reporter.errors.push(safe);
@@ -992,16 +1338,23 @@ async function runAccount(account, index, cfg, deps = {}) {
 /* ------------------------------------------------------------------ */
 
 function emptyState(today = ymdShanghai()) {
-  return { version: 1, date: today, accounts: {} };
+  return { version: 1, date: today, accounts: {}, mint: {} };
 }
 
+// 注意：跨日时 accounts（业务结论 + notified 节流）清空，但 **mint 保留** ——
+// 现签的 count/lastTs 由 mintState 里的 day 字段自己按日重置，
+// 而 blockedUntil 是绝对时间戳（214103 要静默 24 小时，不应被午夜重置清掉）。
 function loadState(file, today = ymdShanghai()) {
   try {
     const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if (obj && typeof obj === 'object' && obj.date === today && obj.accounts && typeof obj.accounts === 'object') {
-      return { version: 1, date: today, accounts: obj.accounts };
+    if (obj && typeof obj === 'object') {
+      const mint = (obj.mint && typeof obj.mint === 'object') ? obj.mint : {};
+      if (obj.date === today && obj.accounts && typeof obj.accounts === 'object') {
+        return { version: 1, date: today, accounts: obj.accounts, mint };
+      }
+      return { ...emptyState(today), mint };
     }
-  } catch { /* 文件不存在/损坏/跨日 → 空状态 */ }
+  } catch { /* 文件不存在/损坏 → 空状态 */ }
   return emptyState(today);
 }
 
@@ -1023,7 +1376,7 @@ function entryFor(state, fp) {
 }
 
 // 当天是否已完成：已打卡 + （抽奖已关闭 或 抽奖已有结论）
-// 「跳过打卡」（QD7_CLOCKIN_MODE=off）不算完成 —— 否则调试模式会把自己记成「今天已签」。
+// 「跳过打卡」（QD7_CLOCKIN=0）不算完成 —— 否则调试模式会把自己记成「今天已签」。
 function isDayComplete(entry, today, opts = {}) {
   if (!entry || typeof entry !== 'object') return false;
   if (entry.date !== today || !entry.signed) return false;
@@ -1173,7 +1526,7 @@ function renderSummary(reporters, options = {}) {
   const failed = list.filter((r) => !r.ok && !r.invalid.length && !r.external.length);
 
   const head = invalid.length
-    ? `⚠️ 有 ${invalid.length} 个账号需要重新抓取换票信息`
+    ? `⚠️ 有 ${invalid.length} 个账号需要重新登录（换票失败）`
     : failed.length
       ? `⚠️ ${failed.length} 个账号未完成`
       : external.length
@@ -1191,9 +1544,11 @@ function renderSummary(reporters, options = {}) {
     lines.push(`【${r.tag}】${r.ok ? '成功' : '失败'}`);
     for (const line of r.lines) lines.push(`  ${line}`);
     if (r.invalid.length) {
-      // 凭证类自有文案：必须覆盖「已失效」「重新登录」并点名变量（不过 noticeSafe）
-      lines.push(`  ❌ 换票 blob 已失效，请重新登录「中国移动」App 进「7日打卡分百万」页，重新抓 loginCheck 后更新 QD7_ACCOUNTS`);
-      for (const h of REFETCH_HOWTO) lines.push(h);
+      // 凭证类自有文案：必须覆盖「已失效」「重新登录」并点名变量（不过 noticeSafe）。
+      // 但**不再**说「重新抓换票 blob」——blob 已不是推荐配置，现签模板才是。
+      lines.push('  ❌ 换票失败：登录态已失效，请重新登录「中国移动」App 后更新 QD7_ACCOUNTS 里该账号的凭据'
+        + '（推荐 "mint" 现签模板，过渡期仍可用旧的换票 blob）');
+      for (const h of MINT_HOWTO) lines.push(h);
     }
     for (const w of r.warnings) lines.push(`  ⚠️ ${w}`);
     for (const e of r.errors) lines.push(`  ❌ ${e}`);
@@ -1215,6 +1570,10 @@ function renderSummary(reporters, options = {}) {
 async function main() {
   const cfg = resolveConfig();
   log(`启动 ${TASK_TITLE}（${hhmmShanghai()} 北京时间）`);
+  if (str(process.env.QD7_CLOCKIN_MODE)) {
+    logWarn('⚠️ QD7_CLOCKIN_MODE 已废弃（打卡改走 templatePrize，不再有策略选择）；'
+      + '如需关闭打卡请改设 QD7_CLOCKIN=0');
+  }
 
   const { accounts, problems } = parseAccounts(cfg.raw);
   if (!accounts.length) {
@@ -1249,7 +1608,8 @@ async function main() {
   log(`共 ${accounts.length} 个账号，其中 ${pending.length} 个待执行`);
   const reporters = [];
   for (let i = 0; i < pending.length; i += 1) {
-    reporters.push(await runAccount(pending[i].account, pending[i].index, cfg, {}));
+    // deps.state：现签限频状态落在状态文件顶层 state.mint（按账号指纹存，不落明文凭证）
+    reporters.push(await runAccount(pending[i].account, pending[i].index, cfg, { state }));
     // 每跑完一个就落盘（只记进度，不消耗通知节流）：中途被打断时已完成的部分不会白跑
     mergeResult(state, reporters[i], today);
     saveState(cfg.stateFile, state);
@@ -1271,7 +1631,7 @@ async function main() {
     process.exitCode = problems.length ? 1 : exitCode;
   };
 
-  // 1) 凭证类失败：该进失效提醒 Bot（文案已自洽：标题与正文都指向重新抓 blob）
+  // 1) 凭证类失败：该进失效提醒 Bot（文案已自洽：标题与正文都指向重新登录 App 更新 mint 模板）
   if (alert.length) return send(reporters, 1);
 
   // 2) 全部成功：成功汇总
@@ -1332,7 +1692,9 @@ async function selfcheck() {
     const p5 = parseAccounts('{"token":"000_fakefakefakefakefakefakefakefake"}');
     check('parse-token-only', p5.accounts.length === 1 && p5.accounts[0].token.startsWith('000_'), true);
     const p6 = parseAccounts('{"cocEnContent":"x","cocAurora":"y","clockIn":{"cocEnContent":"z"}}');
-    check('parse-clockin-incomplete', p6.problems.length === 1 && p6.problems[0].includes('clockIn'), true);
+    // 旧配置里的 clockIn 字段已废弃：忽略而不报错（面板无需改就能升级）
+    check('parse-legacy-clockin-ignored', p6.accounts.length, 1);
+    check('parse-legacy-clockin-problems', p6.problems.length, 0);
     // 配置 JSON 语法错误不得回显输入片段（problems 会进通知；V8 会截取 `..."cocEnContent":LEAKVALUE`）。
     // ⚠️ 断言用**短**标记（'LEAK' 4 字符）：V8 的片段只回显 9-10 字符，
     //    拿长标记（如 SUPERSECRETVALUE）做断言时片段恰好被截断，断言就变成空转
@@ -1343,6 +1705,32 @@ async function selfcheck() {
     // 能拿到位置时把位置带上（便于定位），但依旧不含输入片段
     const p8 = parseAccounts('[1,2');
     check('parse-badjson-position', /position \d+/.test(p8.problems[0]), true);
+
+    // 2.1) 新格式 mint（推荐）与优先级 mint > cocEnContent > token
+    const mintJson = (n, extra = {}) => JSON.stringify({
+      mint: { xk: `FakeXk${n}`, tel: 'fake-tel', reqBody: { cellNum: `FakeCellNum${n}` } },
+      label: `账号${n}`,
+      ...extra,
+    });
+    const pm1 = parseAccounts(`${mintJson(1)}&${acc(2)}&${mintJson(1)}`);
+    check('parse-mint-count', pm1.accounts.length, 2);
+    check('parse-mint-order', pm1.accounts.map((a) => a.label), ['账号1', '账号2']);
+    check('parse-mint-source', pm1.accounts[0].source, 'mint');
+    check('parse-blob-source', pm1.accounts[1].source, 'blob');
+    const pm2 = parseAccounts(JSON.stringify({ mint: { xk: 'x', reqBody: { cellNum: 'c' } }, cocEnContent: 'y', cocAurora: 'z', label: 'a' }));
+    check('parse-priority-mint', pm2.accounts[0].source, 'mint');
+    const pm3 = parseAccounts(JSON.stringify({ cocEnContent: 'y', cocAurora: 'z', token: `000_${'a'.repeat(32)}`, label: 'a' }));
+    check('parse-priority-blob', pm3.accounts[0].source, 'blob');
+    const pm4 = parseAccounts(JSON.stringify({ mint: { tel: 'x' }, label: 'a' }));
+    check('parse-mint-needs-xk', pm4.problems.length === 1 && pm4.problems[0].includes('xk'), true);
+    // 少了 reqBody.cellNum 必须在**本地**就拦住：否则会真发一次 autoLogin（白吃当天 3 次额度）
+    const pm4b = parseAccounts(JSON.stringify({ mint: { xk: 'x' }, label: 'a' }));
+    check('parse-mint-needs-cellnum', pm4b.problems.length === 1 && pm4b.problems[0].includes('cellNum'), true);
+    check('parse-mint-needs-cellnum-no-accounts', pm4b.accounts.length, 0);
+    const pm5 = parseAccounts(JSON.stringify({ mint: 'not-an-object', label: 'a' }));
+    check('parse-mint-not-object', pm5.problems.length, 1);
+    // 多账号保序去重的键=指纹，不得落明文凭证
+    check('parse-mint-fp-no-plaintext', /^[0-9a-f]{12}$/.test(pm1.accounts[0].fp), true);
 
     // 3) 网龄 → 活动 id
     check('pick-V4', pickActivityId('V4'), ACT_V45);
@@ -1357,10 +1745,12 @@ async function selfcheck() {
     check('signed-otherday', isSignedToday(['20261130'], '20261201'), false);
     check('signed-unknown', isSignedToday(undefined, '20261201'), false);
 
-    // 5) 打卡返回码
+    // 5) 打卡返回码（templatePrize @ 打卡活动）
     check('clockin-0', classifyClockInCode('0'), 'ok');
     check('clockin-1000007038', classifyClockInCode('1000007038'), 'ok');
     check('clockin-1000006006', classifyClockInCode('1000006006'), 'ok');
+    check('clockin-1000007034', classifyClockInCode('1000007034'), 'done');
+    check('clockin-1000007074', classifyClockInCode('1000007074'), 'business');
     check('clockin-10', classifyClockInCode('10'), 'business');
 
     // 6) 业务码分类（三档互不重叠）
@@ -1371,6 +1761,8 @@ async function selfcheck() {
     check('api-50', classifyApiCode('50'), 'param');
     check('api-203', classifyApiCode('203'), 'external');
     check('api-1000007041', classifyApiCode('1000007041'), 'done');
+    check('api-1000007034', classifyApiCode('1000007034'), 'done');
+    check('api-1000007074', classifyApiCode('1000007074'), 'business');
     check('api-10', classifyApiCode('10'), 'business');
     check('api-empty', classifyApiCode(''), 'unknown');
 
@@ -1382,10 +1774,21 @@ async function selfcheck() {
       '"coc-aurora":"rXpa1E90tXORzwCLYvF2EOzXur5q"',
       'cocAurora: rXpa1E90tXORzwCLYvF2EOzXur5q',
       'naked 000_0123456789abcdef0123456789abcdef here',
+      // 现签模板里的两份凭证：xk（签名盐）与 cellNum（App 内 RSA 加密的手机号）。
+      // ⚠️ xk 夹具故意不用 80 hex —— 那样会被 `[0-9a-f]{64,}` 兜底规则盖住，
+      //    删掉 SECRET_KEYS 里的 'xk' 自检照样全绿（等于这条防护没被测到）。
+      '{"xk":"FakeXkShape0123456789"}',
+      'xk=FakeXkShape0123456789',
+      '"cellNum":"rXpa1E90tXOR+AAA/BBBB=="',
+      'cellNum: rXpa1E90tXOR+AAA/BBBB==',
+      // App 网关会话 UID：有 key 与裸值两种形态（拿它可以顶掉别的会话）
+      'UID=mhrz00112233445566778899aabbcc',
+      'naked mhrz00112233445566778899aabbcc here',
     ];
     for (const raw of leaked) {
       const out = redactLog(raw);
-      check(`redact:${raw.slice(0, 16)}`, /0123456789abcdef|AAAABBBBCCCC|rXpa1E90tXOR/.test(out), false);
+      check(`redact:${raw.slice(0, 16)}`,
+        /0123456789abcdef|AAAABBBBCCCC|rXpa1E90tXOR|FakeXkShape|mhrz00112233/.test(out), false);
     }
     check('mask-short', maskSecret('abc'), '***');
     check('noticeSafe-hit', noticeSafe('upstream says token expired'), NOTICE_PLACEHOLDER);
@@ -1413,9 +1816,10 @@ async function selfcheck() {
     check('noprize-yes', isNoPrize('999999999999'), true);
     check('noprize-no', isNoPrize('130000011348'), false);
 
-    // 10) maskedMobile 必须取换票响应里的值，而不是配置里的
+    // 10) 打卡请求体：templatePrize 明文，**恰好 3 个字段**
+    //     （变异：多加一个 deviceToken 必然转红）
     const cfg = {
-      clockInMode: 'auto', draw: true, push: false, timeoutMs: 1000,
+      clockIn: true, draw: true, push: false, timeoutMs: 1000,
       gapMs: 0, drawGapMs: 0, maxDraws: DAILY_DRAW_LIMIT,
       stateFile: path.join(require('node:os').tmpdir(), 'qd7-selfcheck-unused.json'),
       referer: REFERER,
@@ -1423,32 +1827,176 @@ async function selfcheck() {
     const fakeAccount = {
       fp: 'fakefp000001',
       label: '账号1',
+      source: 'blob',
+      mint: null,
       cocEnContent: 'FakeCipherBody',
       cocAurora: 'FakeAurora',
       cocEnVersion: LOGIN_EN_VERSION,
-      clockIn: { cocEnContent: 'FakeClockInBody', cocAurora: 'FakeClockInAurora' },
       token: '',
       provinceCode: '571',
-      maskedMobile: '138****0001',   // 配置里的号（不得被使用）
+      maskedMobile: '138****0001',
     };
-    const fakeSession = { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '572', maskedMobile: '139****0002' };
-    const plainPayload = clockInPayload('plain', fakeAccount, fakeSession, ACT_NON_V45);
-    check('plain-mobile-from-response', plainPayload.body.mobile, '139****0002');
-    check('plain-province-from-response', plainPayload.body.provinceCode, '572');
-    check('plain-has-deviceToken', typeof plainPayload.body.deviceToken === 'string' && plainPayload.body.deviceToken.length > 0, true);
-    check('plain-jsonExtParam', JSON.parse(plainPayload.body.jsonExtParam).touchCode, TOUCH_CODE);
-    const replayPayload = clockInPayload('replay', fakeAccount, fakeSession, ACT_NON_V45);
-    check('replay-body', replayPayload.body.cocEnContent, 'FakeClockInBody');
-    check('replay-en-version', replayPayload.headers['coc-en-version'], CLOCKIN_EN_VERSION);
-    checkTrue('replay-has-aurora', replayPayload.headers['coc-aurora'] === 'FakeClockInAurora');
+    const clockBody = buildClockInBody(ACT_NON_V45);
+    check('clock-body-keys', Object.keys(clockBody).sort(), ['activityId', 'jsonExtParam', 'touchCode']);
+    check('clock-body-activity', clockBody.activityId, ACT_NON_V45);
+    check('clock-body-touch', clockBody.touchCode, TOUCH_CODE);
+    check('clock-body-extparam-type', typeof clockBody.jsonExtParam, 'string');
+    check('clock-body-extparam', JSON.parse(clockBody.jsonExtParam).touchCode, TOUCH_CODE);
+    check('clock-body-draw-id', buildClockInBody(ACT_DRAW).activityId, ACT_DRAW);
+    // 失败文案要能区分「不符合网龄条件」与一般「未生效」
+    checkTrue('clock-fail-not-eligible', clockInFailureText({ code: '1000007074', kind: 'business' }).includes('网龄'));
+    checkTrue('clock-fail-other', clockInFailureText({ code: '500', kind: 'business' }).includes('未生效'));
 
-    // 11) 打卡策略组合
-    check('plan-auto-with-blob', buildClockInPlan(fakeAccount, { ...cfg, clockInMode: 'auto' }), ['replay', 'plain']);
-    check('plan-auto-no-blob', buildClockInPlan({ ...fakeAccount, clockIn: null }, { ...cfg, clockInMode: 'auto' }), ['plain']);
-    check('plan-plain', buildClockInPlan(fakeAccount, { ...cfg, clockInMode: 'plain' }), ['plain']);
-    check('plan-replay', buildClockInPlan(fakeAccount, { ...cfg, clockInMode: 'replay' }), ['replay']);
-    check('plan-replay-no-blob', buildClockInPlan({ ...fakeAccount, clockIn: null }, { ...cfg, clockInMode: 'replay' }), []);
-    check('plan-off', buildClockInPlan(fakeAccount, { ...cfg, clockInMode: 'off' }), []);
+    // 10.1) 换票请求体：恰好 {uid, verifyType:3}，AES-128-ECB，密钥 16 字符
+    const lc = buildLoginCheckBody('mhrz00112233445566778899aabbcc');
+    check('lc-key-len', Buffer.byteLength(lc.key, 'utf8'), 16);
+    const lcPlain = JSON.parse(aesEcbDecryptB64(lc.key, lc.cocEnContent));
+    check('lc-uid', lcPlain.uid, 'mhrz00112233445566778899aabbcc');
+    check('lc-keys', Object.keys(lcPlain).sort(), ['uid', 'verifyType']);
+    check('lc-verify-type', lcPlain.verifyType, 3);
+    check('login-verify-type-const', LOGIN_VERIFY_TYPE, 3);
+
+    // 10.2) RSA 公钥加密往返（用现生成的密钥对验证 PKCS#1 + base64，不碰真公钥）
+    const kp = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pubB64 = kp.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    const encKey = rsaEncryptB64(pubB64, lc.key);
+    check('rsa-roundtrip', crypto.privateDecrypt({
+      key: kp.privateKey, padding: crypto.constants.RSA_PKCS1_PADDING,
+    }, Buffer.from(encKey, 'base64')).toString('utf8'), lc.key);
+
+    // 10.3) UID 抽取（App 网关 Set-Cookie → mhrz…）
+    check('uid-extract', extractUid(['JSESSIONID=x; UID=mhrz00112233445566778899aabbcc; ticketID=POD9; Secure']),
+      'mhrz00112233445566778899aabbcc');
+    check('uid-extract-missing', extractUid(['JSESSIONID=x']), '');
+    check('uid-extract-bad', extractUid(['UID=not-a-uid']), '');
+
+    // 11) 现签三道闸门 + 风控码表（纯函数）
+    const now0 = 1796000000;
+    check('gate-open', mintBlockGate({ blockedUntil: 0, blockedCode: '' }, now0).blocked, false);
+    check('gate-risk-blocked', mintBlockGate({ blockedUntil: now0 + 60, blockedCode: '214103' }, now0).blocked, true);
+    check('gate-expired', mintBlockGate({ blockedUntil: now0 - 1, blockedCode: '214103' }, now0).blocked, false);
+    const staleMs = { blockedUntil: now0 + 60, blockedCode: '213245' };
+    const cleared = mintBlockGate(staleMs, now0);
+    check('gate-legacy-cleared', [cleared.blocked, cleared.cleared], [false, true]);
+    check('gate-legacy-cleared-ms', [staleMs.blockedUntil, staleMs.blockedCode], [0, '']);
+    check('risk-silence-233031', MINT_RISK_SILENCE_SEC['233031'], 600);
+    check('risk-silence-214100', MINT_RISK_SILENCE_SEC['214100'], 7200);
+    check('risk-silence-214103', MINT_RISK_SILENCE_SEC['214103'], 86400);
+    check('risk-not-closed', MINT_CLOSED_CODES.has('214103'), false);
+    check('mint-closed-set', MINT_CLOSED_CODES.has('213245'), true);
+    check('mint-network-set', MINT_NETWORK_CODES.has('110001'), true);
+    check('mint-retries', MINT_TRANSIENT_RETRY_SEC, [3, 8]);
+    check('transient-howto-clean', matchesAlertRouting(MINT_TRANSIENT_HOWTO), false);
+    check('throttle-howto-clean', matchesAlertRouting(MINT_THROTTLE_HOWTO), false);
+    check('external-howto-clean', matchesAlertRouting(MINT_EXTERNAL_HOWTO), false);
+    // 配额按北京日期重置；静默（绝对时间戳）跨日保留
+    const stMint = {};
+    const msA = mintState(stMint, 'fpA', '20261201');
+    msA.count = 2;
+    msA.lastTs = now0;
+    check('mint-state-persist', [msA.count, msA.lastTs], [2, now0]);
+    const msB = mintState(stMint, 'fpA', '20261202');
+    check('mint-state-day-reset', [msB.count, msB.lastTs], [0, 0]);
+    msB.blockedUntil = now0 + 3600;
+    check('mint-state-keep-block', mintState(stMint, 'fpA', '20261203').blockedUntil, now0 + 3600);
+    check('mint-state-key-is-fp', Object.keys(stMint.mint), ['fpA']);
+
+    // 11.1) 不完整的 mint 模板（缺 reqBody.cellNum）→ 本地 config_missing，一次 autoLogin 都不发
+    const incompleteCalls = [];
+    let incompleteErr = null;
+    try {
+      await mintAppSession({ fp: 'fpIncomplete1', mint: { xk: 'FakeXkNoCell' } }, cfg, {
+        state: {},
+        request: async (req) => { incompleteCalls.push(req.path); throw new Error('不该发请求'); },
+        sleep: () => {},
+      });
+    } catch (e) { incompleteErr = e; }
+    check('mint-incomplete-type', incompleteErr && incompleteErr.type, 'config_missing');
+    check('mint-incomplete-no-request', incompleteCalls.length, 0);
+
+    // 11.2) 三道闸门在 mintAppSession 里真的拦住了（deps.request 被调用就说明没拦住）
+    const gateCalls = [];
+    const gateReq = async (req) => { gateCalls.push(req.path); throw new Error('闸门未拦住，发了请求'); };
+    const mintAcc = {
+      fp: 'fpgate000001', label: 'g', source: 'mint',
+      mint: { xk: 'FakeXkForGate', reqBody: { cellNum: 'FakeCellNumGate' } }, cocEnContent: '', cocAurora: '', token: '',
+    };
+    const gateCase = async (patch) => {
+      const st = {
+        mint: {
+          [mintAcc.fp]: {
+            day: ymdShanghai(), lastTs: 0, count: 0, blockedUntil: 0, blockedCode: '', ...patch,
+          },
+        },
+      };
+      try {
+        await mintAppSession(mintAcc, cfg, { state: st, request: gateReq, sleep: () => {} });
+        return 'no-error';
+      } catch (e) {
+        return e instanceof Qd7Error ? e.type : `unexpected:${e && e.message}`;
+      }
+    };
+    check('gate-interval', await gateCase({ lastTs: Math.floor(Date.now() / 1000), count: 1 }), 'mint_throttle');
+    check('gate-daily-cap', await gateCase({ count: MINT_MAX_PER_DAY }), 'mint_throttle');
+    check('gate-silence', await gateCase({
+      blockedUntil: Math.floor(Date.now() / 1000) + 600, blockedCode: '214103',
+    }), 'mint_throttle');
+    check('gate-no-network', gateCalls.length, 0);   // 被闸门拦住时一次请求都不该发
+
+    // 11.2) 网关瞬时故障：就地重试 3 次，全失败 → mint_transient 且**回滚**当天配额
+    const transientCalls = [];
+    const transientState = {};
+    const reqTransient = async (req) => {
+      transientCalls.push(req.path);
+      return { httpStatus: 502, setCookies: [], text: '<html>bad gateway</html>' };
+    };
+    let transientErr = null;
+    try {
+      await mintAppSession(mintAcc, cfg, { state: transientState, request: reqTransient, sleep: () => {} });
+    } catch (e) { transientErr = e; }
+    check('transient-type', transientErr && transientErr.type, 'mint_transient');
+    check('transient-attempts', transientCalls.length, 3);         // 1 次 + 2 次重试
+    check('transient-rollback-count', transientState.mint[mintAcc.fp].count, 0);
+    check('transient-rollback-lastts', transientState.mint[mintAcc.fp].lastTs, 0);
+
+    // 11.2b) 现签请求的签名形状：逐项对齐 spec/qwhd-signin.md §5.2
+    //        （xs 要用 URL + **原始明文** + 盐；x-token 是 xk_path_time_nonce；x-sign 绑定本次 JSESSIONID）
+    const shapeReqs = [];
+    const tplShape = { xk: 'FakeXkShape0001', tel: 'fake-tel', reqBody: { cellNum: 'FAKE_CELL_NUM' } };
+    const reqShape = async (req) => {
+      shapeReqs.push(req);
+      if (req.path !== MINT_PATH) throw new Error(`现签形状夹具未覆盖: ${req.path}`);
+      return {
+        httpStatus: 200,
+        setCookies: ['JSESSIONID=jsid-shape; UID=mhrz00112233445566778899aabbcc; ticketID=POD9; Secure'],
+        text: aesEncryptB64(MINT_KEY_RESP, MINT_IV, JSON.stringify({ retCode: '000000', retDesc: '' })),
+      };
+    };
+    const shapeOut = await mintAppSession({ fp: 'fpshape00001', mint: tplShape }, cfg,
+      { state: {}, request: reqShape, sleep: () => {} });
+    check('mint-shape-uid', shapeOut.uid, 'mhrz00112233445566778899aabbcc');
+    const mh = shapeReqs[0].headers || {};
+    check('mint-shape-xqen', mh['x-qen'], '14');            // 漏了直接 403
+    check('mint-shape-ua', mh['user-agent'], MINT_UA);
+    check('mint-shape-nonce8', /^\d{8}$/.test(String(mh['x-nonce'])), true);
+    const plainShape = aesDecryptB64(MINT_KEY_REQ, MINT_IV, shapeReqs[0].body);
+    check('mint-shape-body', plainShape, JSON.stringify(tplShape));
+    check('mint-shape-token-plain', aesDecryptB64(MINT_TOK_KEY, MINT_TOK_IV, String(mh['x-token'])),
+      `${tplShape.xk}_${MINT_PATH}_${mh['x-time']}_${mh['x-nonce']}`);
+    check('mint-shape-xs', mh.xs, md5hex(`${MINT_URL}_${plainShape}_Leadeon/SecurityOrganization`));
+    const shapeJsid = (/JSESSIONID=([^;]+)/.exec(String(mh.cookie || '')) || [])[1];
+    check('mint-shape-cookie-jsid', Boolean(shapeJsid), true);
+    check('mint-shape-sign', mh['x-sign'],
+      md5hex(`${mh['x-token']}_${mh['x-time']}_${mh['x-nonce']}_${shapeJsid}`));
+    check('mint-shape-no-coc-aurora', 'coc-aurora' in mh, false);   // 现签不带活动站那套头
+
+    // 11.3) 缺少凭据的账号只失败自己，不抛到整轮外面
+    const repNoCred = await runAccount({
+      fp: 'fnocred00001', label: '空号', source: '', mint: null, cocEnContent: '', cocAurora: '', token: '',
+    }, 0, { ...cfg, draw: false }, { request: gateReq, sleep: () => {} });
+    check('no-cred-errors', repNoCred.errors.length, 1);
+    check('no-cred-not-ok', repNoCred.ok, false);
+    check('no-cred-no-request', gateCalls.length, 0);
 
     // 12) 通知自洽：标题+正文拼接后过分流，成功路径不得命中、凭证类必须命中
     const okRep = [{
@@ -1461,8 +2009,8 @@ async function selfcheck() {
     check('notify-ok-title', s1.title.includes('1/1'), true);
     const badRep = [{
       tag: '账号1', fp: 'f1', ok: false, signed: false, signedDays: 0, draws: 0, drawDone: false,
-      lines: ['❌ 换票失败(loginCheck 拒绝了这份 blob)'],
-      invalid: ['账号1 换票 blob 已失效'], errors: [], external: [], warnings: [],
+      lines: ['❌ 换票失败（loginCheck 拒绝了本次登录）'],
+      invalid: ['账号1 换票失败'], errors: [], external: [], warnings: [],
     }];
     const s2 = renderSummary(badRep);
     check('notify-cred-alert', matchesAlertRouting(`${s2.title}\n${s2.content}`), true);
@@ -1498,6 +2046,18 @@ async function selfcheck() {
     check('state-rollover-clear', Object.keys(loadState(tmpState, '20261201').accounts).length, 0);
     fs.writeFileSync(tmpState, JSON.stringify({ version: 1, date: '20261201', accounts: { f1: { signed: true, drawDone: true } } }));
     check('state-same-day-keep', loadState(tmpState, '20261201').accounts.f1.signed, true);
+    // 现签限频状态必须**跨日保留**（accounts 清空，mint 不动）：214103 要静默 24 小时，
+    // 若跟着 accounts 一起被午夜重置，风控码会在第二天立刻再打一次 autoLogin。
+    const mintSnap = { f1: { day: '19700101', lastTs: 1796000000, count: 2, blockedUntil: 1796003600, blockedCode: '214103' } };
+    fs.writeFileSync(tmpState, JSON.stringify({
+      version: 1, date: '19700101', accounts: { f1: { signed: true, drawDone: true } }, mint: mintSnap,
+    }));
+    const rolled = loadState(tmpState, '20261201');
+    check('state-rollover-clears-accounts', Object.keys(rolled.accounts).length, 0);
+    check('state-rollover-keeps-mint-block', rolled.mint.f1.blockedUntil, 1796003600);
+    check('state-rollover-keeps-mint-code', rolled.mint.f1.blockedCode, '214103');
+    fs.writeFileSync(tmpState, JSON.stringify({ version: 1, date: '20261201', accounts: {}, mint: mintSnap }));
+    check('state-same-day-keeps-mint', loadState(tmpState, '20261201').mint.f1.count, 2);
     fs.unlinkSync(tmpState);
 
     check('complete-yes', isDayComplete({ date: '20261201', signed: true, drawDone: true }, '20261201', { draw: true }), true);
@@ -1543,11 +2103,14 @@ async function selfcheck() {
     mergeResult(stD, drawRep, '20261201');
     check('merge-drawn-once', stD.accounts.fdraw.drawn, 2);
 
-    // 14) 端到端夹具：换票 → 网龄 → 查状态(空) → 重放打卡 → 复核(已签) → 抽奖 → 订单
+    // 14) 端到端夹具：换票(blob 兼容路径) → 网龄 → 查状态(空) → templatePrize 打卡 → 复核(已签) → 抽奖 → 订单
+    //     打卡与抽奖现在共用一个接口，靠 body 里的 activityId 区分（夹具必须按真实协议分支）。
     const hits = [];
+    const bodies = [];
     const route = (json) => ({ httpStatus: 200, text: JSON.stringify(json), setCookies: [] });
     const mkRequest = (overrides = {}) => async (req) => {
       hits.push(req.path);
+      if (req.body) bodies.push({ path: req.path, body: JSON.parse(req.body) });
       if (overrides[req.path]) return overrides[req.path](req);
       switch (req.path) {
         case LOGIN_PATH:
@@ -1566,12 +2129,15 @@ async function selfcheck() {
           return route(hits.filter((p) => p === CLOCKIN_QUERY_PATH).length === 1
             ? { code: '0', message: '成功', data: { clockInDateList: ['20261130'], taskCompleted: '1' } }
             : { code: '0', message: '成功', data: { clockInDateList: ['20261130', ymdShanghai()], taskCompleted: '1' } });
-        case CLOCKIN_PATH:
+        case TEMPLATE_PRIZE_PATH: {
+          const body = JSON.parse(req.body || '{}');
+          if (body.activityId === ACT_DRAW) {
+            return route({ code: '0', message: '成功', data: { skuCode: '999999999999', prizeId: '1', prizeCode: 'p1' } });
+          }
           return route({ code: '0', message: '成功', data: { skuCode: null } });
+        }
         case DRAW_NUM_PATH:
           return route({ code: '0', message: '成功', data: { dayRemainNum: 1, monthRemainNum: 60 } });
-        case TEMPLATE_PRIZE_PATH:
-          return route({ code: '0', message: '成功', data: { skuCode: '999999999999', prizeId: '1', prizeCode: 'p1' } });
         case ORDER_LIST_PATH:
           return route({ code: '0', message: '成功', data: { total: 2, activityOrderDTO: { [ACT_DRAW]: [{ skuCode: '999999999999', skuName: '谢谢惠顾' }] } } });
         default:
@@ -1590,7 +2156,13 @@ async function selfcheck() {
     checkTrue('e2e-log-clockin', runReporter.lines.some((l) => l.includes('今日打卡成功')));
     checkTrue('e2e-log-prize', runReporter.lines.some((l) => l.includes('谢谢惠顾')));
     checkTrue('e2e-notice-clean', !matchesAlertRouting(`${renderSummary([runReporter]).title}\n${renderSummary([runReporter]).content}`));
-    check('e2e-hits', hits, [LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH, CLOCKIN_PATH, CLOCKIN_QUERY_PATH, DRAW_NUM_PATH, TEMPLATE_PRIZE_PATH, ORDER_LIST_PATH]);
+    check('e2e-hits', hits, [LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH, TEMPLATE_PRIZE_PATH, CLOCKIN_QUERY_PATH, DRAW_NUM_PATH, TEMPLATE_PRIZE_PATH, ORDER_LIST_PATH]);
+    // 打卡与抽奖的 body 形状（同一个接口，不同 activityId）
+    const clockInBodySent = bodies.find((b) => b.path === TEMPLATE_PRIZE_PATH && b.body.activityId === ACT_NON_V45);
+    const drawBodySent = bodies.find((b) => b.path === TEMPLATE_PRIZE_PATH && b.body.activityId === ACT_DRAW);
+    check('e2e-clockin-body-keys', Object.keys(clockInBodySent.body).sort(), ['activityId', 'jsonExtParam', 'touchCode']);
+    check('e2e-clockin-no-devicetoken', 'deviceToken' in clockInBodySent.body, false);
+    check('e2e-draw-body-touch', drawBodySent.body.touchCode, TOUCH_CODE);
 
     // 14.1) 幂等：状态里今天已签完 → 零请求（main 里的 pending 过滤就是这条）
     const stDone = emptyState(ymdShanghai());
@@ -1610,9 +2182,8 @@ async function selfcheck() {
       if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
       throw new Error(`已签账号不该发写请求: ${req.path}`);
     };
-    const rep2 = await runAccount({ ...fakeAccount, clockIn: null }, 0, cfg, { request: req2, sleep: () => {} });
-    check('idem-no-clockin-write', hits2.includes(CLOCKIN_PATH), false);
-    check('idem-no-template-prize', hits2.includes(TEMPLATE_PRIZE_PATH), false);
+    const rep2 = await runAccount(fakeAccount, 0, cfg, { request: req2, sleep: () => {} });
+    check('idem-no-template-prize', hits2.includes(TEMPLATE_PRIZE_PATH), false);   // 已签就不该再发写请求
     check('idem-ok', rep2.ok, true);
     check('idem-used-v45', hits2.includes(CLOCKIN_QUERY_PATH), true);
 
@@ -1627,14 +2198,43 @@ async function selfcheck() {
           ? { code: '0', data: { clockInDateList: [], taskCompleted: '1' } }
           : { code: '0', data: { clockInDateList: [ymdShanghai()], taskCompleted: '1' } });
       }
-      if (req.path === CLOCKIN_PATH) return route({ code: '10', message: '领取失败！' });
       if (req.path === DRAW_NUM_PATH) return route({ code: '0', data: { dayRemainNum: 0 } });
       if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
       throw new Error(`夹具未覆盖: ${req.path}`);
     };
-    const rep3 = await runAccount(fakeAccount, 0, cfg, { request: req3, sleep: () => {} });
+    // 打卡返回非 0（例如旧的「领取失败」）但复核已签 → 仍判成功（只认服务端状态）
+    const req3w = async (req) => {
+      if (req.path === TEMPLATE_PRIZE_PATH) {
+        hits3.push(req.path);
+        return route({ code: '10', message: '领取失败！' });
+      }
+      return req3(req);
+    };
+    const rep3 = await runAccount(fakeAccount, 0, cfg, { request: req3w, sleep: () => {} });
     check('code10-but-signed-ok', rep3.ok, true);
-    check('code10-both-modes-tried', hits3.filter((p) => p === CLOCKIN_PATH).length, 2);
+    check('code10-clockin-once', hits3.filter((p) => p === TEMPLATE_PRIZE_PATH).length, 1);
+
+    // 14.3b) templatePrize 回 1000007038（前端同一套「已打卡」码）→ 打卡 kind=ok，通知要带奖励那一行。
+    //        这条同时守住「生产代码真的在用 classifyClockInCode」：换回 classifyApiCode 时
+    //        1000007038 会被归成 business，这一行就消失 → 自检转红（否则那几条断言测的是死函数）。
+    const hits3b = [];
+    const req3b = async (req) => {
+      hits3b.push(req.path);
+      if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
+      if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
+      if (req.path === CLOCKIN_QUERY_PATH) {
+        return route(hits3b.filter((p) => p === CLOCKIN_QUERY_PATH).length === 1
+          ? { code: '0', data: { clockInDateList: [], taskCompleted: '1' } }
+          : { code: '0', data: { clockInDateList: [ymdShanghai()], taskCompleted: '1' } });
+      }
+      if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '1000007038', message: '已打卡' });
+      if (req.path === DRAW_NUM_PATH) return route({ code: '0', data: { dayRemainNum: 0 } });
+      if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
+      throw new Error(`夹具未覆盖: ${req.path}`);
+    };
+    const rep3b = await runAccount(fakeAccount, 0, cfg, { request: req3b, sleep: () => {} });
+    check('code7038-signed-ok', rep3b.ok, true);
+    checkTrue('code7038-reward-line', rep3b.lines.some((l) => l.includes('奖励已随打卡下发')));
 
     // 14.4) 换票被拒 → 凭证类，文案必须命中失效分流
     const req4 = async (req) => {
@@ -1675,7 +2275,7 @@ async function selfcheck() {
         // 复核那一次返回非 JSON → schema_changed（非凭证类）
         return { httpStatus: 200, text: '<html>gateway error</html>', setCookies: [] };
       }
-      if (req.path === CLOCKIN_PATH) return route({ code: '0', message: '成功', data: {} });
+      if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '0', message: '成功', data: {} });
       if (req.path === DRAW_NUM_PATH) return route({ code: '0', data: { dayRemainNum: 0 } });
       if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
       throw new Error(`夹具未覆盖: ${req.path}`);
@@ -1702,7 +2302,7 @@ async function selfcheck() {
       if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
       if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
       if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: [], taskCompleted: '1' } });
-      if (req.path === CLOCKIN_PATH) return route({ code: '0', message: '成功', data: {} });
+      if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '0', message: '成功', data: {} });
       throw new Error(`夹具未覆盖: ${req.path}`);
     };
     const rep7 = await runAccount(fakeAccount, 0, cfg, { request: req7, sleep: () => {} });
@@ -1710,7 +2310,33 @@ async function selfcheck() {
     check('empty-after-clockin-not-signed', rep7.signed, false);
     check('empty-after-clockin-errors', rep7.errors.length, 1);
 
-    // 14.8) QD7_CLOCKIN_MODE=off：跳过打卡不算失败，也不记「已签」
+    // 14.7b) 打卡被拒 1000007074（不符合网龄条件）→ 复核仍空 → business 文案要点出原因
+    const repNE = await runAccount(fakeAccount, 0, cfg, {
+      request: async (req) => {
+        if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '1000007074', message: '不符合网龄活动参与条件' });
+        return req7(req);
+      },
+      sleep: () => {},
+    });
+    check('not-eligible-not-ok', repNE.ok, false);
+    checkTrue('not-eligible-names-reason', repNE.errors.some((e) => e.includes('网龄')));
+
+    // 14.7c) 打卡被限流 203（活动太火爆）→ external：不进异常清单、不改退出码
+    //        （若没有 submitClockIn 里的 external 抛出，它会掉到「复核仍空 → business」，把平台限流报成"脚本失败"）
+    const rep203 = await runAccount(fakeAccount, 0, cfg, {
+      request: async (req) => {
+        if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '203', message: '活动太火爆了' });
+        return req7(req);
+      },
+      sleep: () => {},
+    });
+    check('clockin-203-external', rep203.external.length, 1);
+    check('clockin-203-no-errors', rep203.errors.length, 0);
+    check('clockin-203-not-ok', rep203.ok, false);
+    checkTrue('clockin-203-notice-no-alert', !matchesAlertRouting(`${
+      renderSummary([rep203]).title}\n${renderSummary([rep203]).content}`));
+
+    // 14.8) QD7_CLOCKIN=0：跳过打卡不算失败，也不记「已签」
     const hits8 = [];
     const req8 = async (req) => {
       hits8.push(req.path);
@@ -1719,41 +2345,144 @@ async function selfcheck() {
       if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: [], taskCompleted: '1' } });
       if (req.path === DRAW_NUM_PATH) return route({ code: '0', data: { dayRemainNum: 0 } });
       if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
-      throw new Error(`QD7_CLOCKIN_MODE=off 不该写打卡: ${req.path}`);
+      throw new Error(`QD7_CLOCKIN=0 不该写打卡: ${req.path}`);
     };
-    const rep8 = await runAccount(fakeAccount, 0, { ...cfg, clockInMode: 'off' }, { request: req8, sleep: () => {} });
+    const rep8 = await runAccount(fakeAccount, 0, { ...cfg, clockIn: false }, { request: req8, sleep: () => {} });
     check('clockin-off-skipped', rep8.skippedClockIn, true);
     check('clockin-off-not-signed', rep8.signed, false);
     check('clockin-off-ok', rep8.ok, true);
-    check('clockin-off-no-write', hits8.includes(CLOCKIN_PATH), false);
+    check('clockin-off-no-write', hits8.includes(TEMPLATE_PRIZE_PATH), false);
+    checkTrue('clockin-off-names-env', rep8.warnings.some((w) => w.includes('QD7_CLOCKIN=0')));
+    checkTrue('clockin-off-notice-no-alert', !matchesAlertRouting(`${
+      renderSummary([rep8]).title}\n${renderSummary([rep8]).content}`));
     const stOff = emptyState(ymdShanghai());
     mergeResult(stOff, rep8, ymdShanghai());
     check('clockin-off-not-complete', isDayComplete(stOff.accounts[fakeAccount.fp], ymdShanghai(), { draw: true }), false);
 
-    // 14.9) QD7_CLOCKIN_MODE=replay 但没配 clockIn blob → 配置不全，**不得**当「跳过=成功」
+    // 共用：只覆盖登录/网龄/打卡状态，其余由 extra 提供
     const mkBase = (extra = {}) => async (req) => {
+      if (extra[req.path]) return extra[req.path](req);   // 覆盖优先于默认值，否则「已签」场景无法构造
       if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
       if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
       if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: [], taskCompleted: '1' } });
-      if (extra[req.path]) return extra[req.path](req);
       throw new Error(`夹具未覆盖: ${req.path}`);
     };
-    const rep9 = await runAccount({ ...fakeAccount, clockIn: null }, 0,
-      { ...cfg, clockInMode: 'replay', draw: false }, { request: mkBase(), sleep: () => {} });
-    check('replay-no-blob-not-ok', rep9.ok, false);
-    check('replay-no-blob-not-skipped', rep9.skippedClockIn, false);
-    check('replay-no-blob-errors', rep9.errors.length, 1);
-    checkTrue('replay-no-blob-names-var', rep9.errors[0].includes('QD7_CLOCKIN_MODE'));
-    const stR9 = emptyState('20261201');
-    const r9 = applyResults(stR9, [{ fp: 'f1' }], [rep9], '20261201');
-    check('replay-no-blob-notify-error', r9.errors.length, 1);
-    check('replay-no-blob-no-alert', r9.alert.length, 0);
-    checkTrue('replay-no-blob-notice-no-alert', !matchesAlertRouting(`${
-      renderSummary([rep9]).title}\n${renderSummary([rep9]).content}`));
 
-    // 14.10) 打卡后复核查询遇网络故障 → 归外部（不计入异常清单、不改退出码），但不得判成功
+    // 14.9) 现签端到端：autoLogin → UID → loginCheck(verifyType=3) → User-Token → 查状态
+    const mintHits = [];
+    const mintShape = [];
+    const mintStateRef = {};
+    const reqM = async (req) => {
+      mintHits.push(req.path);
+      if (req.path === MINT_PATH) {
+        return {
+          httpStatus: 200,
+          setCookies: ['JSESSIONID=fake-jsid; UID=mhrz00112233445566778899aabbcc; Comment=SessionServer-unity; Path=/;HTTPOnly; ticketID=POD9; Secure'],
+          text: aesEncryptB64(MINT_KEY_RESP, MINT_IV, JSON.stringify({ retCode: '000000', retDesc: '' })),
+        };
+      }
+      if (req.path === LOGIN_PATH) {
+        const h = req.headers || {};
+        mintShape.push({
+          aurora: Boolean(h['coc-aurora']), auroraV: h['coc-aurora-v'], en: h['coc-en-version'], hasBody: Boolean(req.body),
+        });
+        return route({ code: '0', data: { token: '000_fefefefefefefefefefefefefefefefe', provinceCode: '571', maskedMobile: '139****0002' } });
+      }
+      if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
+      if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: [ymdShanghai()], taskCompleted: '1' } });
+      throw new Error(`现签夹具未覆盖: ${req.path}`);
+    };
+    const repM = await runAccount(mintAcc, 0, { ...cfg, draw: false }, {
+      state: mintStateRef, request: reqM, sleep: () => {},
+    });
+    check('mint-e2e-ok', repM.ok, true);
+    check('mint-e2e-hits', mintHits, [MINT_PATH, LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH]);
+    check('mint-e2e-aurora', mintShape[0].aurora, true);
+    check('mint-e2e-aurora-v', mintShape[0].auroraV, '2');
+    check('mint-e2e-en-version', mintShape[0].en, LOGIN_EN_VERSION);
+    check('mint-e2e-has-body', mintShape[0].hasBody, true);
+    check('mint-e2e-count', mintStateRef.mint[mintAcc.fp].count, 1);
+    checkTrue('mint-e2e-log', repM.lines.some((l) => l.includes('换票成功')));
+    checkTrue('mint-e2e-notice-no-alert', !matchesAlertRouting(`${renderSummary([repM]).title}\n${renderSummary([repM]).content}`));
+
+    // 14.10) 现签被限频 → external（不进失效 Bot、不改退出码），且一次请求都不发
+    const repThr = await runAccount(mintAcc, 0, { ...cfg, draw: false }, {
+      state: {
+        mint: {
+          [mintAcc.fp]: {
+            day: ymdShanghai(), lastTs: Math.floor(Date.now() / 1000), count: 1, blockedUntil: 0, blockedCode: '',
+          },
+        },
+      },
+      request: gateReq,
+      sleep: () => {},
+    });
+    check('mint-throttle-external', repThr.external.length, 1);
+    check('mint-throttle-no-errors', repThr.errors.length, 0);
+    check('mint-throttle-no-invalid', repThr.invalid.length, 0);
+    check('mint-throttle-not-ok', repThr.ok, false);
+    check('mint-throttle-no-request', gateCalls.length, 0);
+    checkTrue('mint-throttle-howto', repThr.lines.some((l) => l.includes('下一轮会自动重试')));
+    checkTrue('mint-throttle-notice-no-alert', !matchesAlertRouting(`${renderSummary([repThr]).title}\n${renderSummary([repThr]).content}`));
+    const stThr = emptyState(ymdShanghai());
+    const rThr = applyResults(stThr, [mintAcc], [repThr], ymdShanghai());
+    check('mint-throttle-aggregate-external', rThr.external.length, 1);
+    check('mint-throttle-aggregate-no-alert', rThr.alert.length, 0);
+
+    // 14.11) 现签被风控(214103) → mint_throttle + 写静默；不是凭证类，不重试
+    const riskCalls = [];
+    const reqRisk = async (req) => {
+      riskCalls.push(req.path);
+      return {
+        httpStatus: 200,
+        setCookies: [],
+        text: aesEncryptB64(MINT_KEY_RESP, MINT_IV, JSON.stringify({ retCode: '214103' })),
+      };
+    };
+    const riskState = {};
+    const repRisk = await runAccount(mintAcc, 0, { ...cfg, draw: false }, {
+      state: riskState, request: reqRisk, sleep: () => {},
+    });
+    check('mint-risk-external', repRisk.external.length, 1);
+    check('mint-risk-no-invalid', repRisk.invalid.length, 0);
+    check('mint-risk-no-errors', repRisk.errors.length, 0);
+    check('mint-risk-requests-1', riskCalls.length, 1);   // 明确拒绝码不重试
+    check('mint-risk-blocked', riskState.mint[mintAcc.fp].blockedCode, '214103');
+    // 静默**窗口**必须真写进去（只写 code 不写 until，下一轮会立刻再打一次 autoLogin）
+    check('mint-risk-silence-written',
+      riskState.mint[mintAcc.fp].blockedUntil >= Math.floor(Date.now() / 1000) + MINT_RISK_SILENCE_SEC['214103'] - 5, true);
+    checkTrue('mint-risk-notice-no-alert', !matchesAlertRouting(`${renderSummary([repRisk]).title}\n${renderSummary([repRisk]).content}`));
+
+    // 14.11b) 两个一碰就误判的码：213245（一键登录通道临时不可用）/ 110001（运营商网络绑定）
+    //         → 必须归 external；若落进 credential，就会推「已失效 / 重新登录」把用户引去重抓模板（模板是好的）。
+    //         同时不是风控码，**不**写静默。
+    for (const [code, label] of [['213245', 'closed'], ['110001', 'network']]) {
+      const codeCalls = [];
+      const codeState = {};
+      const repCode = await runAccount(mintAcc, 0, { ...cfg, draw: false }, {
+        state: codeState,
+        request: async (req) => {
+          codeCalls.push(req.path);
+          return {
+            httpStatus: 200,
+            setCookies: [],
+            text: aesEncryptB64(MINT_KEY_RESP, MINT_IV, JSON.stringify({ retCode: code })),
+          };
+        },
+        sleep: () => {},
+      });
+      check(`mint-${label}-external`, repCode.external.length, 1);
+      check(`mint-${label}-no-invalid`, repCode.invalid.length, 0);
+      check(`mint-${label}-no-errors`, repCode.errors.length, 0);
+      check(`mint-${label}-once`, codeCalls.length, 1);              // 明确拒绝码不重试
+      check(`mint-${label}-no-silence`, codeState.mint[mintAcc.fp].blockedUntil, 0);
+      checkTrue(`mint-${label}-no-alert`, !matchesAlertRouting(`${
+        renderSummary([repCode]).title}\n${renderSummary([repCode]).content}`));
+    }
+
+    // 14.12) 打卡后复核查询遇网络故障 → 归外部（不计入异常清单、不改退出码），但不得判成功
     const req10 = mkBase({
-      [CLOCKIN_PATH]: () => route({ code: '0', message: '成功', data: {} }),
+      [TEMPLATE_PRIZE_PATH]: () => route({ code: '0', message: '成功', data: {} }),
       // 第二次查询（复核）抛网络错
     });
     let q10 = 0;
@@ -1777,15 +2506,15 @@ async function selfcheck() {
     checkTrue('verify-net-notice-no-alert', !matchesAlertRouting(`${
       renderSummary([rep10]).title}\n${renderSummary([rep10]).content}`));
 
-    // 14.11) 账号名（用户自填 label）也是外部动态文本，命中关键词必须收口成中性占位
+    // 14.13) 账号名（用户自填 label）也是外部动态文本，命中关键词必须收口成中性占位
     //        （否则「成功」通知会被用户自己的别名拖进失效 Bot）
     const rep11 = await runAccount({ ...fakeAccount, label: 'invalid号' }, 0,
-      { ...cfg, clockInMode: 'off', draw: false }, { request: mkBase(), sleep: () => {} });
+      { ...cfg, clockIn: false, draw: false }, { request: mkBase(), sleep: () => {} });
     check('tag-sanitized', rep11.tag, NOTICE_PLACEHOLDER);
     checkTrue('tag-sanitized-notice-no-alert', !matchesAlertRouting(`${
       renderSummary([rep11]).title}\n${renderSummary([rep11]).content}`));
 
-    // 14.12) 抽奖被限流(203) → 归外部（不污染异常清单/退出码）
+    // 14.14) 抽奖被限流(203) → 归外部（不污染异常清单/退出码）
     const hits12 = [];
     const req12 = async (req) => {
       hits12.push(req.path);
@@ -1806,6 +2535,59 @@ async function selfcheck() {
     check('draw-203-aggregate-no-errors', r12.errors.length, 0);
     checkTrue('draw-203-notice-no-alert', !matchesAlertRouting(`${
       renderSummary([rep12]).title}\n${renderSummary([rep12]).content}`));
+
+    // 14.15) drawDayNum 说分享任务还没做 → 调 task/task 后重查次数（+1），再抽
+    let shareBody = null;
+    let drawNumCalls = 0;
+    const shareHits = [];
+    const reqShare = async (req) => {
+      shareHits.push(req.path);
+      if (req.path === DRAW_NUM_PATH) {
+        drawNumCalls += 1;
+        return route({
+          code: '0',
+          data: { dayRemainNum: drawNumCalls === 1 ? 0 : 1, shareTaskDone: drawNumCalls === 1 ? false : true },
+        });
+      }
+      if (req.path === TASK_PATH) {
+        shareBody = JSON.parse(req.body || '{}');
+        return route({ code: '0', message: '成功' });
+      }
+      if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '0', data: { skuCode: NO_PRIZE_SKU, skuName: '谢谢惠顾' } });
+      if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
+      return mkBase({
+        [CLOCKIN_QUERY_PATH]: () => route({ code: '0', data: { clockInDateList: [ymdShanghai()], taskCompleted: '1' } }),
+      })(req);
+    };
+    const repShare = await runAccount(fakeAccount, 0, cfg, { request: reqShare, sleep: () => {} });
+    check('share-task-called', shareHits.includes(TASK_PATH), true);
+    check('share-task-draw-num-twice', drawNumCalls, 2);
+    check('share-task-draws-1', repShare.draws, 1);
+    check('share-task-activity', shareBody && shareBody.activityId, ACT_DRAW);
+    check('share-task-id', shareBody && shareBody.taskId, SHARE_TASK_ID);
+    check('share-task-touch', shareBody && shareBody.extParam && shareBody.extParam.touchCode, TOUCH_CODE);
+    check('share-task-ok', repShare.ok, true);
+
+    // 14.16) 分享任务失败**不阻断**抽奖（只记 ⚠️）
+    let drawNumCalls2 = 0;
+    const reqShareFail = async (req) => {
+      if (req.path === DRAW_NUM_PATH) {
+        drawNumCalls2 += 1;
+        return route({ code: '0', data: { dayRemainNum: 1, shareTaskDone: false } });
+      }
+      if (req.path === TASK_PATH) return route({ code: '500', message: '服务不可用' });
+      if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '0', data: { skuCode: NO_PRIZE_SKU, skuName: '谢谢惠顾' } });
+      if (req.path === ORDER_LIST_PATH) return route({ code: '0', data: { total: 0, activityOrderDTO: {} } });
+      return mkBase({
+        [CLOCKIN_QUERY_PATH]: () => route({ code: '0', data: { clockInDateList: [ymdShanghai()], taskCompleted: '1' } }),
+      })(req);
+    };
+    const repShareFail = await runAccount(fakeAccount, 0, cfg, { request: reqShareFail, sleep: () => {} });
+    check('share-fail-still-draws', repShareFail.draws, 1);
+    check('share-fail-warns', repShareFail.warnings.some((w) => w.includes('分享任务')), true);
+    check('share-fail-ok', repShareFail.ok, true);
+    check('share-fail-draw-num-once', drawNumCalls2, 1);   // 分享失败就不重查
+    checkTrue('share-fail-notice-no-alert', !matchesAlertRouting(`${renderSummary([repShareFail]).title}\n${renderSummary([repShareFail]).content}`));
 
     // 15) 自检全程离线：上面的真实网络层一次都没被调用
     check('offline-no-transport-hit', netHits.length, 0);
@@ -1863,12 +2645,25 @@ module.exports = {
   classifyApiCode,
   decideDrawCount,
   isNoPrize,
-  buildClockInPlan,
-  clockInPayload,
+  clockInFailureText,
+  buildClockInBody,
+  buildLoginCheckBody,
+  aesEncryptB64,
+  aesDecryptB64,
+  aesEcbEncryptB64,
+  aesEcbDecryptB64,
+  rsaEncryptB64,
+  md5hex,
+  extractUid,
+  mintState,
+  mintBlockGate,
+  mintAppSession,
   mintSession,
   queryClockIn,
   submitClockIn,
   runDraws,
+  completeShareTask,
+  queryDrawNum,
   queryOrders,
   describePrizes,
   runAccount,
@@ -1879,10 +2674,17 @@ module.exports = {
   applyResults,
   renderSummary,
   MSG_MISSING,
+  MINT_TRANSIENT_HOWTO,
+  MINT_THROTTLE_HOWTO,
+  MINT_EXTERNAL_HOWTO,
+  MINT_HOWTO,
   constants: {
-    ORIGIN, LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH, CLOCKIN_PATH,
-    DRAW_NUM_PATH, TEMPLATE_PRIZE_PATH, ORDER_LIST_PATH,
-    TOUCH_CODE, ACT_NON_V45, ACT_V45, ACT_DRAW,
-    LOGIN_EN_VERSION, CLOCKIN_EN_VERSION, NO_PRIZE_SKU, DAILY_DRAW_LIMIT,
+    ORIGIN, LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH,
+    DRAW_NUM_PATH, TEMPLATE_PRIZE_PATH, ORDER_LIST_PATH, TASK_PATH,
+    TOUCH_CODE, ACT_NON_V45, ACT_V45, ACT_DRAW, SHARE_TASK_ID,
+    LOGIN_EN_VERSION, LOGIN_VERIFY_TYPE, NO_PRIZE_SKU, DAILY_DRAW_LIMIT,
+    MINT_URL, MINT_PATH, MINT_KEY_REQ, MINT_KEY_RESP, MINT_IV,
+    MINT_TOK_KEY, MINT_TOK_IV, MINT_MIN_INTERVAL_SEC, MINT_MAX_PER_DAY,
+    MINT_RISK_SILENCE_SEC, MINT_CLOSED_CODES, MINT_NETWORK_CODES, MINT_TRANSIENT_RETRY_SEC,
   },
 };
