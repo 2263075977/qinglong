@@ -320,6 +320,11 @@ const SIGN_VERIFY_GAP_MS = 2500;
 const CODE_TASK_OK = '0';                 // task/* 的 resultCode
 const CODE_TASK_GONE = '-1118';           // 任务不存在（taskId 过期）
 const CODE_LOTTERY_OK = '200';            // lottery/* 的 code（**字符串**）
+// lottery/lottery **中奖**的 code（2026-12-03 实测）：
+//   {"code":60000,"msg":"您中奖了!","data":{…奖品…}}
+// 旧代码只认 '200'，于是把「您中奖了!」判成 UNKNOWN → 整轮失败 + 退出码 1。
+// 这是本活动最值得高兴的一条响应，绝不能再报失败。
+const CODE_LOTTERY_WON = '60000';
 const CODE_CREDENTIAL = '40';             // 顶层凭证类业务码（code:"40" 无权限）
 // 风控评分拒绝（2026-11-28 实测抽奖）：
 //   {"code":-1,"message":"访问过于频繁,请稍后再试",
@@ -1537,7 +1542,7 @@ function classify(family, res) {
   }
 
   const code = payload.code === undefined || payload.code === null ? '' : String(payload.code);
-  if (code === CODE_LOTTERY_OK) {
+  if (code === CODE_LOTTERY_OK || code === CODE_LOTTERY_WON) {
     // ⚠️ 外层 code:"200" + success:true 不是成功判据，真正的是 data.resultCode（实测）
     return nestedVerdict(payload.data) || done(KIND.OK, code);
   }
@@ -4270,6 +4275,24 @@ ${n2.content}`;
       // 另一个外壳（task/* 用 resultCode）
       check('cls-busy-task', C('task', { resultCode: 999, msg: '活动太火爆啦，请稍后重试' }).kind, KIND.BUSY);
       check('cls-busy-code-const', CODE_BUSY, '999');
+
+      // ---- code=60000「您中奖了!」是**中奖**，不是失败（2026-12-03 实测）----
+      // 旧行为：只认 '200' → 60000 落 UNKNOWN → 通知「抽奖失败（code=60000 您中奖了!）」+ 退出码 1。
+      const WON_60000 = { code: 60000, msg: '您中奖了!', data: { prizeName: '2元话费兑换券' }, success: true };
+      check('cls-won-60000', C('lottery', WON_60000).kind, KIND.OK);
+      check('cls-won-60000-ok', C('lottery', WON_60000).ok, true);
+      check('cls-won-60000-string', C('lottery', { code: '60000', msg: '您中奖了!' }).ok, true);
+      check('cls-won-const', CODE_LOTTERY_WON, '60000');
+      // 60000 也要过二次嵌套判定（万一 data 里还套 resultCode 失败，不能当成功）
+      check('cls-won-60000-nested-cred',
+        C('lottery', { code: 60000, data: { resultCode: -516, msg: '用户未登录或登录已失效' } }).kind,
+        KIND.CREDENTIAL);
+      // 奖品名解析（响应里 data 是奖品对象）
+      check('prize-name-direct', pickPrizeName({ prizeName: '2元话费兑换券' }), '2元话费兑换券');
+      check('prize-name-award', pickPrizeName({ awardName: '100MB流量券' }), '100MB流量券');
+      check('prize-name-sku', pickPrizeName({ skuName: '66元话费兑换券' }), '66元话费兑换券');
+      check('prize-name-nested', pickPrizeName({ prize: { prizeName: '500MB流量券' } }), '500MB流量券');
+      check('prize-name-none', pickPrizeName({ foo: 1 }), null);
       // 文案不得把「忙」说成失败/未知
       check('describe-busy-wording', describeFailure(C('lottery', BUSY_LOTTERY)).includes('稍后重试'), true);
       check('describe-busy-not-unknown', describeFailure(C('lottery', BUSY_LOTTERY)).includes('未知业务码'), false);
