@@ -1376,8 +1376,13 @@ async function run(config, args, deps = {}) {
         }
       }
     } catch (error) {
-      // 复核阶段遇到上游 5xx 同样计入 errors：本轮结论不再可信，必须非零退出码
-      recordError('verify', error);
+      // 复核阶段的 5xx 只记日志：本轮写操作已全部完成，不能因为一次收尾抖动把成功轮次标红
+      // （error-handling.md：收尾复核的 5xx 只记日志、不进 errors、不改退出码）
+      if (error.type === 'upstream_error') {
+        log(`${LOG_PREFIX} ⚠️ 复核阶段遇上游 5xx（HTTP ${error.statusCode || '5xx'}），本轮进度以步骤结果为准，不判失败`);
+      } else {
+        recordError('verify', error);
+      }
     }
   }
 
@@ -1465,13 +1470,15 @@ function formatResult(summary) {
   }
 
   if (summary.errors.length > 0) {
-    // 上游 5xx 属非凭证类失败：只放分类 + 状态码，不回显上游响应体。
-    // 这里绝不能出现失效分流关键词（发生异常 / 已失效 / 登录失效 / 重新登录 / invalid / expired），
-    // 否则站点抖动会被误读成「Cookie 过期」，诱导用户去重抓 WHOS_COOKIE。
+    // 上游 5xx 属「非凭证类真失败」（本轮没做完）：按 logging-and-notify.md 的 2026-12-02 修订，
+    // 必须以 ❌ 发生异常: 开头才能进告警 Bot —— 普通 Bot 是「一切正常」的频道，混进去会被当日常消息略过。
+    // 同时绝不能出现凭证类关键词（已失效 / 失效 / 登录失效 / cookie失效 / ck失效 / 账号失效 / 账号过期 /
+    // 重新登录 / invalid / expired），否则会被误读成「Cookie 过期」，诱导用户去重抓 WHOS_COOKIE。
+    // 上游响应原文（可能自带 invalid/expired）只进 console 日志，不进通知。
     const upstreamFailure = summary.errors.find(e => e.type === 'upstream_error');
     if (upstreamFailure) {
       const code = Number(upstreamFailure.statusCode) > 0 ? `（HTTP ${upstreamFailure.statusCode}）` : '（HTTP 5xx）';
-      lines.push(`❌ 上游接口不可用${code}，本轮未全部完成，请等站点恢复后重跑`);
+      lines.push(`❌ 发生异常：上游接口不可用${code}，本轮未全部完成，请等站点恢复后重跑`);
     }
     lines.push('\n错误详情:');
     for (const err of summary.errors) {
