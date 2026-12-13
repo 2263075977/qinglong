@@ -16,6 +16,8 @@
  *   WHOS_FRAME_ID_MAX    帧 ID 采样上界，默认 106896533
  *   WHOS_FRAME_ID_SPAN   采样区间宽度，默认 3000000
  *   WHOS_KEEP_FAVORITES  true 时永不取消收藏，默认 false
+ *   WHOS_UPSTREAM_RETRY  只读会话探测（/api/user/profile、/api/user/tasks）遇 5xx 的额外重试次数，
+ *                        默认 2，0 = 不重试。写接口（签到/评分/收藏/分享）永不自动重试
  *
  * CLI:
  *   --status-only        只读模式：验证会话并显示任务进度，不执行任何写操作
@@ -39,6 +41,15 @@ const DEFAULT_FRAME_ID_MAX = 106896533;
 const DEFAULT_FRAME_ID_SPAN = 3000000;
 const MAX_CANDIDATE_ATTEMPTS = 120;
 const MAX_CONSECUTIVE_ERRORS = 3;
+
+// 5xx 只对「只读会话探测」重试：那两个 GET 不产生任何写入，重试安全。
+// 写接口（签到/评分/取消评分/收藏/分享）可能已到达源站，重试有重复副作用风险，故永不重试。
+// 退避是 3s → 6s → 6s…（单次等待封顶），整次探测共享 10s 等待预算：
+// 默认 2 次额外尝试最多多等 9s；即使把 WHOS_UPSTREAM_RETRY 调大，也不会把 cron 拖长。
+const DEFAULT_UPSTREAM_RETRY = 2;
+const UPSTREAM_RETRY_BASE_DELAY_MS = 3000;
+const UPSTREAM_RETRY_MAX_DELAY_MS = 6000;
+const UPSTREAM_RETRY_BUDGET_MS = 10000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const LOG_PREFIX = '[whos-daily]';
 const TASK_TITLE = 'whos.tv 每日任务';
@@ -132,6 +143,13 @@ function parsePositiveInteger(raw, defaultValue) {
   return (Number.isFinite(n) && n > 0) ? n : defaultValue;
 }
 
+// 允许 0（= 关闭重试）的非负整数解析，未配置时用默认值
+function parseNonNegativeInteger(raw, defaultValue) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return defaultValue;
+  const n = parseInt(raw, 10);
+  return (Number.isFinite(n) && n >= 0) ? n : defaultValue;
+}
+
 function parseBoolean(raw) {
   if (typeof raw === 'boolean') return raw;
   if (typeof raw === 'string') {
@@ -180,6 +198,7 @@ function getConfig(env = process.env) {
     frameIdMax: parsePositiveInteger(env.WHOS_FRAME_ID_MAX, DEFAULT_FRAME_ID_MAX),
     frameIdSpan: parsePositiveInteger(env.WHOS_FRAME_ID_SPAN, DEFAULT_FRAME_ID_SPAN),
     keepFavorites: parseBoolean(env.WHOS_KEEP_FAVORITES),
+    upstreamRetry: parseNonNegativeInteger(env.WHOS_UPSTREAM_RETRY, DEFAULT_UPSTREAM_RETRY),
   };
 }
 
@@ -217,6 +236,7 @@ whos.tv 每日任务自动化
   WHOS_FRAME_ID_MAX    帧 ID 采样上界，默认 ${DEFAULT_FRAME_ID_MAX}
   WHOS_FRAME_ID_SPAN   采样区间宽度，默认 ${DEFAULT_FRAME_ID_SPAN}
   WHOS_KEEP_FAVORITES  true 时永不取消收藏，默认 false
+  WHOS_UPSTREAM_RETRY  只读会话探测遇 5xx 的额外重试次数，默认 ${DEFAULT_UPSTREAM_RETRY}（0 = 不重试）
 
 示例:
   WHOS_COOKIE="laravel_session=xxx" node gongyizhan/whos-daily.js
@@ -440,9 +460,9 @@ function classifyTransport(result) {
     return 'schema_changed';
   }
 
-  // 5xx
+  // 5xx：上游/边缘故障，与 Cookie 无关，必须与「业务码非成功」的 api_error 区分开
   if (statusCode >= 500) {
-    return 'api_error';
+    return 'upstream_error';
   }
 
   // 2xx
@@ -722,14 +742,52 @@ function formatShanghaiTime(date = new Date()) {
 // Task Executors
 // ============================================================================
 
+// 只读 GET 的有限重试：仅在 classifyTransport() 判为 upstream_error（HTTP 5xx）时重试，
+// 耗尽 / 用完等待预算后返回最后一次 result，由调用方决定抛什么错。写接口不得走这里。
+async function requestReadWithRetry(ctx, apiPath, options = {}) {
+  const { config, state, request, log } = ctx;
+  const sleep = ctx.sleep || defaultSleep;
+  const maxRetries = Number.isFinite(config.upstreamRetry) ? config.upstreamRetry : DEFAULT_UPSTREAM_RETRY;
+  let retries = 0;
+  let waitedMs = 0;
+
+  for (;;) {
+    const result = await request(config, state, apiPath, options);
+    if (classifyTransport(result) !== 'upstream_error' || retries >= maxRetries) {
+      return result;
+    }
+    const delayMs = Math.min(UPSTREAM_RETRY_BASE_DELAY_MS * 2 ** retries, UPSTREAM_RETRY_MAX_DELAY_MS);
+    if (waitedMs + delayMs > UPSTREAM_RETRY_BUDGET_MS) {
+      // 没有预算的退避会挂死 cron：宁可尽早报错，也不要一直等上游
+      log(`${LOG_PREFIX} GET ${apiPath} 上游 5xx（HTTP ${result.statusCode}），等待预算 ${UPSTREAM_RETRY_BUDGET_MS}ms 已用尽，不再重试`);
+      return result;
+    }
+    retries++;
+    waitedMs += delayMs;
+    log(`${LOG_PREFIX} GET ${apiPath} 上游 5xx（HTTP ${result.statusCode}），${delayMs}ms 后第 ${retries}/${maxRetries} 次重试`);
+    await sleep(delayMs);
+  }
+}
+
 async function fetchProfile(ctx) {
-  const { config, state, request } = ctx;
-  const result = await request(config, state, '/api/user/profile', { method: 'GET' });
+  const { log } = ctx;
+  const result = await requestReadWithRetry(ctx, '/api/user/profile', { method: 'GET' });
   const classification = classifyTransport(result);
 
   if (classification === 'auth_failed') {
     throw new WhosDailyError('登录失败，请更新 WHOS_COOKIE', {
       type: 'auth_failed',
+      statusCode: result.statusCode,
+      path: '/api/user/profile',
+    });
+  }
+
+  if (classification === 'upstream_error') {
+    // 上游响应体（如 Cloudflare 的 "error code: 502"）只进面板日志：
+    // 原文可能自带 invalid/expired 等分流关键词，拼进通知会把非凭证故障误送失效提醒 Bot
+    log(`${LOG_PREFIX} 上游 5xx 响应预览: ${scrubText(result.textPreview)}`);
+    throw new WhosDailyError(`上游接口不可用（HTTP ${result.statusCode}），站点返回 5xx，与 Cookie 无关，请稍后重试或等下一轮`, {
+      type: 'upstream_error',
       statusCode: result.statusCode,
       path: '/api/user/profile',
     });
@@ -749,12 +807,22 @@ async function fetchProfile(ctx) {
 }
 
 async function fetchTasks(ctx) {
-  const { config, state, request, log } = ctx;
-  const result = await request(config, state, '/api/user/tasks', { method: 'GET' });
+  const { log } = ctx;
+  const result = await requestReadWithRetry(ctx, '/api/user/tasks', { method: 'GET' });
   const classification = classifyTransport(result);
 
   if (classification === 'auth_failed') {
     throw new WhosDailyError('获取任务进度失败：登录失效', { type: 'auth_failed' });
+  }
+
+  if (classification === 'upstream_error') {
+    // 站点挂了不进盲做模式：盲做只会白发一轮写请求，且失败原因不可复核
+    log(`${LOG_PREFIX} 上游 5xx 响应预览: ${scrubText(result.textPreview)}`);
+    throw new WhosDailyError(`获取任务进度失败：上游接口不可用（HTTP ${result.statusCode}），站点返回 5xx，与 Cookie 无关，请稍后重试或等下一轮`, {
+      type: 'upstream_error',
+      statusCode: result.statusCode,
+      path: '/api/user/tasks',
+    });
   }
 
   if (classification !== 'ok') {
@@ -799,14 +867,25 @@ async function doSignin(ctx) {
   } else {
     summary.signin = { type: 'failed', error: analysis.type, message: analysis.message };
     if (isFatalType(analysis.type)) {
-      throw new WhosDailyError(`签到遇 ${analysis.type}，终止后续写操作`, { type: analysis.type });
+      throw new WhosDailyError(fatalStepMessage('签到', analysis.type, result.statusCode), { type: analysis.type, statusCode: result.statusCode, path: '/api/user/tasks/signin' });
     }
     log(`${LOG_PREFIX} 签到失败: ${analysis.type}，继续后续任务`);
   }
 }
 
 function isFatalType(type) {
-  return type === 'auth_failed' || type === 'challenge_required';
+  // upstream_error 也算致命：5xx 时继续按候选帧空转只会白发写入，且失败原因不可复核
+  return type === 'auth_failed' || type === 'challenge_required' || type === 'upstream_error';
+}
+
+// 中途步骤遇致命类型时的统一文案。5xx 要明确“上游问题 + 状态码”，
+// 且只拼分类与状态码（不回显响应体，否则会把 invalid/expired 带进通知分流）。
+function fatalStepMessage(action, type, statusCode, suffix = '终止后续写操作') {
+  if (type === 'upstream_error') {
+    const code = Number.isFinite(Number(statusCode)) && Number(statusCode) > 0 ? `（HTTP ${statusCode}）` : '';
+    return `${action}遇上游接口不可用${code}，与 Cookie 无关，${suffix}`;
+  }
+  return `${action}遇 ${type}，${suffix}`;
 }
 
 // 任务循环内的单次写请求：超时/socket 错误不再抛出，而是归为 'network_error' 交给调用方按"本次尝试失败"处理，
@@ -916,8 +995,8 @@ async function doRateAndFavorite(ctx) {
         } else {
           log(`${LOG_PREFIX} 收藏重试失败: ${retryAnalysis}`);
         }
-      } else if (['auth_failed', 'challenge_required'].includes(favAnalysis)) {
-        throw new WhosDailyError(`收藏遇 ${favAnalysis}，终止`, { type: favAnalysis });
+      } else if (isFatalType(favAnalysis)) {
+        throw new WhosDailyError(fatalStepMessage('收藏', favAnalysis, favResult && favResult.statusCode, '终止'), { type: favAnalysis, statusCode: favResult && favResult.statusCode });
       } else if (favAnalysis === 'api_error' || favAnalysis === 'network_error') {
         consecutiveErrors++;
         log(`${LOG_PREFIX} 收藏 frame ${frameId} ${favAnalysis} (连续 ${consecutiveErrors})`);
@@ -963,8 +1042,8 @@ async function doRateAndFavorite(ctx) {
         } else {
           log(`${LOG_PREFIX} 评分重试失败: ${retryAnalysis}`);
         }
-      } else if (['auth_failed', 'challenge_required'].includes(rateAnalysis)) {
-        throw new WhosDailyError(`评分遇 ${rateAnalysis}，终止`, { type: rateAnalysis });
+      } else if (isFatalType(rateAnalysis)) {
+        throw new WhosDailyError(fatalStepMessage('评分', rateAnalysis, rateResult && rateResult.statusCode, '终止'), { type: rateAnalysis, statusCode: rateResult && rateResult.statusCode });
       } else if (rateAnalysis === 'api_error' || rateAnalysis === 'network_error') {
         consecutiveErrors++;
         log(`${LOG_PREFIX} 评分 frame ${frameId} ${rateAnalysis} (连续 ${consecutiveErrors})`);
@@ -993,6 +1072,18 @@ async function doRateAndFavorite(ctx) {
       summary.favorite = { type: 'partial', current: favoriteCount, max: favoriteNeeded, attempts, kept: false, message: `候选 ID 已用尽（${attempts} 次尝试，命中 ${favoriteCount} 个）` };
     }
   }
+}
+
+// 取消收藏安全协议里的「恢复收藏」写请求：遇 5xx / 凭证失效按致命处理，
+// 不再继续后续写操作（写接口绝不自动重试，故这里只判类型）
+async function refavoriteOrThrow(ctx, frameId) {
+  const { config, state, request } = ctx;
+  const result = await request(config, state, `/api/frames/${frameId}/favorite`, { method: 'POST' });
+  const analysis = analyzeMutationResponse(result);
+  if (isFatalType(analysis)) {
+    throw new WhosDailyError(fatalStepMessage('恢复收藏', analysis, result.statusCode), { type: analysis, statusCode: result.statusCode });
+  }
+  return analysis;
 }
 
 async function doUnfavorite(ctx) {
@@ -1043,6 +1134,10 @@ async function doUnfavorite(ctx) {
     log(`${LOG_PREFIX} 取消收藏失败: ${unfavAnalysis}，保留收藏`);
     summary.favorite.kept = true;
     summary.favorite.keptReason = `取消失败 (${unfavAnalysis})`;
+    if (isFatalType(unfavAnalysis)) {
+      // 上游故障/凭证失效：保留收藏并终止后续写操作，由上层记入 errors 并置非零退出码
+      throw new WhosDailyError(fatalStepMessage('取消收藏', unfavAnalysis, unfavResult.statusCode), { type: unfavAnalysis, statusCode: unfavResult.statusCode });
+    }
     return;
   }
 
@@ -1053,7 +1148,7 @@ async function doUnfavorite(ctx) {
     log(`${LOG_PREFIX} 取消收藏后无法读取进度，保留收藏`);
     // Try to re-favorite
     await pause(PAUSE_MIN_MS, PAUSE_MAX_MS, sleep);
-    await request(config, state, `/api/frames/${firstId}/favorite`, { method: 'POST' });
+    await refavoriteOrThrow(ctx, firstId);
     summary.favorite.kept = true;
     summary.favorite.keptReason = '验证后无法读取进度';
     return;
@@ -1065,7 +1160,7 @@ async function doUnfavorite(ctx) {
   if (after < before) {
     log(`${LOG_PREFIX} 取消收藏会扣回任务进度，恢复收藏并保留`);
     await pause(PAUSE_MIN_MS, PAUSE_MAX_MS, sleep);
-    await request(config, state, `/api/frames/${firstId}/favorite`, { method: 'POST' });
+    await refavoriteOrThrow(ctx, firstId);
     summary.favorite.kept = true;
     summary.favorite.keptReason = '取消会扣回任务进度';
     return;
@@ -1080,6 +1175,9 @@ async function doUnfavorite(ctx) {
     const analysis = analyzeMutationResponse(result);
     if (analysis === 'ok' || analysis === 'skip') {
       log(`${LOG_PREFIX} 取消收藏 frame ${id} 成功`);
+    } else if (isFatalType(analysis)) {
+      // 上游故障/凭证失效：立即停掉剩余写操作（继续只会白发请求），交给上层记入 errors
+      throw new WhosDailyError(fatalStepMessage('取消收藏', analysis, result.statusCode), { type: analysis, statusCode: result.statusCode });
     } else {
       log(`${LOG_PREFIX} 取消收藏 frame ${id} 失败: ${analysis}（继续）`);
     }
@@ -1139,7 +1237,7 @@ async function doShare(ctx) {
       }
     } else if (isFatalType(analysis)) {
       summary.share = { type: 'failed', error: analysis, current: shareCount, max: shareNeeded };
-      throw new WhosDailyError(`分享遇 ${analysis}，终止后续写操作`, { type: analysis });
+      throw new WhosDailyError(fatalStepMessage('分享', analysis, result.statusCode), { type: analysis, statusCode: result.statusCode });
     } else if (analysis === 'network_error') {
       consecutiveErrors++;
       if (consecutiveErrors < MAX_CONSECUTIVE_ERRORS) {
@@ -1187,6 +1285,8 @@ async function run(config, args, deps = {}) {
     summary.errors.push({
       stage,
       type: error.type || 'runtime_error',
+      // 状态码进通知/日志，便于区分 5xx 与业务失败；不拼响应体（可能自带分流关键词）
+      statusCode: error.statusCode,
       message: scrubText(error.message),
     });
   };
@@ -1194,7 +1294,7 @@ async function run(config, args, deps = {}) {
   // Step 1: 会话验证失败（含登录失效）直接返回，不做任何写操作
   log(`${LOG_PREFIX} 验证会话...`);
   try {
-    summary.user = await fetchProfile({ config, state, request, log });
+    summary.user = await fetchProfile({ config, state, request, log, sleep });
   } catch (error) {
     recordError('profile', error);
     return summary;
@@ -1206,7 +1306,7 @@ async function run(config, args, deps = {}) {
   let mode;
   let tasks;
   try {
-    ({ mode, tasks } = await fetchTasks({ config, state, request, log }));
+    ({ mode, tasks } = await fetchTasks({ config, state, request, log, sleep }));
   } catch (error) {
     recordError('tasks', error);
     return summary;
@@ -1222,7 +1322,7 @@ async function run(config, args, deps = {}) {
 
   const ctx = { config, state, request, tasks, summary, log, mode, sleep, random };
 
-  // 单个任务的非致命失败只记录并继续；auth_failed / challenge_required 为致命，停止后续写操作
+  // 单个任务的非致命失败只记录并继续；auth_failed / challenge_required / upstream_error 为致命，停止后续写操作
   const steps = [
     ['signin', async () => { await pause(PAUSE_MIN_MS, PAUSE_MAX_MS, sleep); await doSignin(ctx); }],
     ['rate_favorite', () => doRateAndFavorite(ctx)],
@@ -1276,6 +1376,7 @@ async function run(config, args, deps = {}) {
         }
       }
     } catch (error) {
+      // 复核阶段遇到上游 5xx 同样计入 errors：本轮结论不再可信，必须非零退出码
       recordError('verify', error);
     }
   }
@@ -1364,6 +1465,14 @@ function formatResult(summary) {
   }
 
   if (summary.errors.length > 0) {
+    // 上游 5xx 属非凭证类失败：只放分类 + 状态码，不回显上游响应体。
+    // 这里绝不能出现失效分流关键词（发生异常 / 已失效 / 登录失效 / 重新登录 / invalid / expired），
+    // 否则站点抖动会被误读成「Cookie 过期」，诱导用户去重抓 WHOS_COOKIE。
+    const upstreamFailure = summary.errors.find(e => e.type === 'upstream_error');
+    if (upstreamFailure) {
+      const code = Number(upstreamFailure.statusCode) > 0 ? `（HTTP ${upstreamFailure.statusCode}）` : '（HTTP 5xx）';
+      lines.push(`❌ 上游接口不可用${code}，本轮未全部完成，请等站点恢复后重跑`);
+    }
     lines.push('\n错误详情:');
     for (const err of summary.errors) {
       lines.push(`  [${err.stage}] ${err.type}: ${err.message}`);
@@ -1377,7 +1486,7 @@ function formatResult(summary) {
 }
 
 function decideExitCode(summary) {
-  const FATAL_TYPES = ['auth_failed', 'challenge_required', 'network_error', 'config_error', 'schema_changed'];
+  const FATAL_TYPES = ['auth_failed', 'challenge_required', 'upstream_error', 'network_error', 'config_error', 'schema_changed'];
   if (summary.errors.some(e => FATAL_TYPES.includes(e.type))) {
     return 1;
   }
@@ -1486,6 +1595,7 @@ module.exports = {
   requestJson,
   classifyTransport,
   getRetryAfterMs,
+  requestReadWithRetry,
   isSuccessPayload,
   getMessage,
   getPayloadCode,
@@ -1497,5 +1607,7 @@ module.exports = {
   createFrameIdSampler,
   formatResult,
   decideExitCode,
+  isFatalType,
+  fatalStepMessage,
   run,
 };
