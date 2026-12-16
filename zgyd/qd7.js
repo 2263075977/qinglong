@@ -176,6 +176,14 @@ const CODE_DRAW_DONE = new Set(['1000007041']);                  // 当日已无
 const CODE_ALREADY_SIGNED = new Set(['1000007034']);
 // 2026-12-02 实测：换成 V4-V5 活动 id 打 V0-V3 账号会回这个（活动维度校验生效）
 const CODE_NOT_ELIGIBLE = new Set(['1000007074']);
+// 2026-12-16 现网实测（面板日志 zgyd_qd7/2026-12-16-08-35-00-031.log）：
+// 该账号 12-15 已打满 7/7，12-16 起服务端按「本期周期已结束」拒绝继续打卡，
+// message=「签到周期已结束」，code=1000007032。
+// 这是服务端明示的**生命周期终态**，不是脚本故障、不是凭证失效、也不是网络问题 ——
+// 必须建模成正常终态（ended），否则每轮都会把「本期已满」误报成「打卡未生效」。
+// 前端 bundle（usePrizeRedemption）在 isComplete = taskCompleted==='0' || completedDays>=7 时
+// 根本不发打卡请求，所以这个码在前端从不以错误文案暴露 —— 脚本缺的就是这层语义。
+const CODE_PERIOD_ENDED = new Set(['1000007032']);
 
 // 下游 Node-RED 分流关键词（与 .trellis/spec/qinglong/logging-and-notify.md 一致）
 const ALERT_KEYWORDS = '已失效,无效用户,失效,cookie失效,ck失效,登录失效,账号失效,账号过期,重新登录,发生异常,invalid,expired';
@@ -468,10 +476,14 @@ function resolveConfig(env = process.env) {
 //   0 / 1000007038 / 1000006006 = 前端同一套「已打卡」判定
 //   1000007034 = 当日已签到（2026-12-02 实测的幂等回执）
 //   1000007074 = 不符合网龄活动参与条件（换活动/等级才能解决）
+//   1000007032 = 签到周期已结束（本期 7 天已打满，2026-12-16 现网实测）
+// 四档互不重叠：ok=本次受理/已签（仍要复核）、done=幂等回执（仍要复核）、
+// ended=本期不能再签（**不该**再复核「今天有没有签上」）、business=真失败。
 function classifyClockInCode(code) {
   const c = String(code ?? '').trim();
   if (CODE_CLOCKIN_OK.has(c)) return 'ok';
   if (CODE_ALREADY_SIGNED.has(c)) return 'done';
+  if (CODE_PERIOD_ENDED.has(c)) return 'ended';
   return 'business';
 }
 
@@ -498,6 +510,17 @@ function pickActivityId(level) {
 function isSignedToday(list, today) {
   if (!Array.isArray(list)) return false;
   return list.map((x) => String(x ?? '').trim()).includes(String(today));
+}
+
+// 本期是否已打满：服务端 clockInDateList 的长度达到周期天数。
+// 分工：前置判据只是**优化**（省掉一次注定被拒的写请求与复核读取），**不是**正确性保证；
+//       正确性由 classifyClockInCode 的 ended 兜底（runAccount 的 [5] 分支）保证。
+//   - 删前置、保留兜底：稳定场景仍由兜底判成功，只是每轮多发一次写请求 + 一次复核；
+//   - 删兜底、保留前置：只有「list 未满 7 但服务端仍回 1000007032」的瞬态才会退回
+//     2026-12-16 那个「周期结束被误判为失败」的 bug。
+// 自愈：新周期开始时 clockInDateList 会重置为空，本判据自然不再命中，无需任何开关。
+function isPeriodComplete(list, target = WEEK_TARGET_DAYS) {
+  return Array.isArray(list) && list.length >= target;
 }
 
 // 剩余次数 → 本次实际抽几次：0/未知 → 0；超过上限按上限
@@ -1149,6 +1172,9 @@ async function runAccount(account, index, cfg, deps = {}) {
     signed: false,
     skippedClockIn: false,
     unverified: false,
+    // 本期 7 天已打满（前置判据命中）或服务端回 1000007032（返回码兜底命中）。
+    // 两者都把本期视为「已无待办」：ok=true、退出码 0、跳过抽奖。
+    periodEnded: false,
     signedDays: 0,
     draws: 0,
     drawDone: false,
@@ -1221,49 +1247,82 @@ async function runAccount(account, index, cfg, deps = {}) {
       log(`${tag} ✅ 今日已打卡（第 ${before.days} 天 / 共 ${WEEK_TARGET_DAYS} 天），本轮不发写请求`);
       reporter.lines.push(`✅ 今日已打卡（第 ${before.days} 天 / 共 ${WEEK_TARGET_DAYS} 天，无需操作）`);
     } else if (!cfg.clockIn) {
-      // 用户显式关掉了打卡（QD7_CLOCKIN=0）：这是「跳过」，不是失败
+      // 用户显式关掉了打卡（QD7_CLOCKIN=0）：这是「跳过」，不是失败。
+      // ⚠️ 必须排在 isPeriodComplete 之前：QD7_CLOCKIN=0 表示用户主动不签到，
+      //    即使 clockInDateList 已满 7 条也不得走 periodEnded 分支把 signed 置 true
+      //    —— 那是没签过的事实造假（见 spec/error-handling.md「状态位不是动作证据」）。
       reporter.skippedClockIn = true;
       reporter.warnings.push('已按 QD7_CLOCKIN=0 跳过打卡');
       reporter.lines.push('⏭️ 已按 QD7_CLOCKIN=0 跳过打卡');
+    } else if (isPeriodComplete(before.list)) {
+      // 本期已满 7 天：服务端会拒绝继续打卡（code=1000007032），别再发注定被拒的写请求。
+      // 抽奖与打卡同属「7日打卡三期」生命周期，周期结束一并跳过（假设：夺宝同期结束）；
+      // 抽奖跳过的唯一控制点在下方 [6] 的 periodEnded gate（这里只置 periodEnded，不置 drawDone）。
+      reporter.periodEnded = true;
+      reporter.signed = true;
+      reporter.signedDays = before.days;
+      log(`${tag} ✅ 本期 ${WEEK_TARGET_DAYS} 天打卡已满（第 ${before.days} 天 / 共 ${WEEK_TARGET_DAYS} 天），不发写请求，抽奖同期结束`);
+      reporter.lines.push(`✅ 本期 ${WEEK_TARGET_DAYS} 天打卡已满（第 ${before.days} 天 / 共 ${WEEK_TARGET_DAYS} 天），无需再打卡`);
+      reporter.lines.push('⏭️ 本期抽奖随打卡周期一并结束，下一期自动恢复');
     } else {
       // [4] 打卡：templatePrize（明文，无 WASM / 无 deviceToken）
       const attempt = await submitClockIn(session, cfg, activityId, deps);
       const codeText = `code=${safeCode(attempt.code)}${attempt.kind === 'done' ? '(当日已签到)' : ''}`;
 
-      // [5] 复核：只认服务端状态
-      const verify = await verifyClockIn(session, cfg, activityId, today, deps);
-      if (verify.signed === true) {
+      if (attempt.kind === 'ended') {
+        // 返回码兜底：前置判据没拦住（例如服务端已重置 list 但仍拒绝旧周期）时，
+        // 「签到周期已结束」仍是正常终态 —— 不得进入 clockInFailureText、不得抛 business。
+        // ⚠️ 必须在 verifyClockIn **之前**判定：服务端已明示终态，无需再复核
+        //    （既省一次注定读不到今天的查询，也避免该查询抛 credential 把终态误覆盖成失败）。
+        // 抽奖跳过的唯一控制点在下方 [6] 的 periodEnded gate（这里只置 periodEnded，不置 drawDone）。
+        reporter.periodEnded = true;
         reporter.signed = true;
-        reporter.signedDays = verify.days;
-        log(`${tag} ✅ 打卡生效（返回码 ${codeText}，复核第 ${verify.days} 天）`);
-        reporter.lines.push(`✅ 今日打卡成功（第 ${verify.days} 天 / 共 ${WEEK_TARGET_DAYS} 天；返回码 ${codeText}）`);
-        if (attempt.kind === 'ok') {
-          reporter.lines.push('🎁 打卡奖励已随打卡下发（服务端未回具体券名）');
-        }
-      } else if (verify.signed === null) {
-        // 复核查询本身失败：**不**把「返回成功」当成功（写接口空转的反模式）。
-        // 只如实报告未确认；下一轮 cron 会先查状态，真签上了就零写请求跳过。
-        // ⚠️ 必须让 ok=false（unverified），否则「未确认」会被静默当成成功。
-        reporter.unverified = true;
-        const vErr = verify.error;
-        const vType = vErr instanceof Qd7Error ? vErr.type : 'business';
-        const vSafe = noticeSafe(vErr && vErr.message ? vErr.message : String(vErr));
-        if (vType === 'network') {
-          // 外部服务故障（超时/DNS/TLS）：只记提示 + 进度，不进异常清单、不改退出码
-          // （spec/error-handling.md「外部服务故障不该污染退出码」）
-          reporter.external.push(`打卡复核查询未完成: ${vSafe}`);
-          reporter.lines.push('⚠️ 打卡请求已发出，但复核查询未完成（网络问题，非配置问题），下一轮会自动复核');
-        } else {
-          reporter.warnings.push('打卡请求已发出但复核查询失败，未能二次确认（下一轮会自动复核）');
-          reporter.lines.push('⚠️ 打卡请求已发出，但复核查询失败，未能确认是否生效');
-        }
+        reporter.signedDays = before.days;
+        log(`${tag} ✅ 本期打卡周期已结束（code=${safeCode(attempt.code)}），无需操作，抽奖同期结束`);
+        reporter.lines.push(`✅ 本期打卡周期已结束（返回码 code=${safeCode(attempt.code)}），无需操作`);
+        reporter.lines.push('⏭️ 本期抽奖随打卡周期一并结束，下一期自动恢复');
       } else {
-        throw new Qd7Error('business', clockInFailureText(attempt));
+        // [5] 复核：只认服务端状态
+        const verify = await verifyClockIn(session, cfg, activityId, today, deps);
+        if (verify.signed === true) {
+          reporter.signed = true;
+          reporter.signedDays = verify.days;
+          log(`${tag} ✅ 打卡生效（返回码 ${codeText}，复核第 ${verify.days} 天）`);
+          reporter.lines.push(`✅ 今日打卡成功（第 ${verify.days} 天 / 共 ${WEEK_TARGET_DAYS} 天；返回码 ${codeText}）`);
+          if (attempt.kind === 'ok') {
+            reporter.lines.push('🎁 打卡奖励已随打卡下发（服务端未回具体券名）');
+          }
+        } else if (verify.signed === null) {
+          // 复核查询本身失败：**不**把「返回成功」当成功（写接口空转的反模式）。
+          // 只如实报告未确认；下一轮 cron 会先查状态，真签上了就零写请求跳过。
+          // ⚠️ 必须让 ok=false（unverified），否则「未确认」会被静默当成成功。
+          reporter.unverified = true;
+          const vErr = verify.error;
+          const vType = vErr instanceof Qd7Error ? vErr.type : 'business';
+          const vSafe = noticeSafe(vErr && vErr.message ? vErr.message : String(vErr));
+          if (vType === 'network') {
+            // 外部服务故障（超时/DNS/TLS）：只记提示 + 进度，不进异常清单、不改退出码
+            // （spec/error-handling.md「外部服务故障不该污染退出码」）
+            reporter.external.push(`打卡复核查询未完成: ${vSafe}`);
+            reporter.lines.push('⚠️ 打卡请求已发出，但复核查询未完成（网络问题，非配置问题），下一轮会自动复核');
+          } else {
+            reporter.warnings.push('打卡请求已发出但复核查询失败，未能二次确认（下一轮会自动复核）');
+            reporter.lines.push('⚠️ 打卡请求已发出，但复核查询失败，未能确认是否生效');
+          }
+        } else {
+          throw new Qd7Error('business', clockInFailureText(attempt));
+        }
       }
     }
 
     // [6] 抽奖
-    if (!cfg.draw) {
+    // 打卡周期已结束 ⇒ 同期的夺宝也结束：跳过整个抽奖段（零请求），不给返回码再制造失败。
+    // ⚠️ 抽奖跳过的**唯一**控制点：两条 periodEnded 分支都不再各自置 drawDone，
+    //    回退只需删掉这个 gate（去掉后抽奖恢复、打卡结论不变）—— 避免分散在多处回退漏改。
+    if (reporter.periodEnded) {
+      reporter.drawDone = true;
+      // 文案已在上面两条分支各自补上（含 ⏭️ 说明），这里不再重复追加
+    } else if (!cfg.draw) {
       reporter.lines.push('⏭️ 已按 QD7_DRAW=0 跳过抽奖');
       reporter.drawDone = true;
     } else {
@@ -1400,6 +1459,10 @@ function mergeResult(state, reporter, today = ymdShanghai()) {
     entry.signedDays = numOrNull(reporter.signedDays);
   }
   if (reporter.drawDone) entry.drawDone = true;
+  // 只作可观测性：让日志/排查时能一眼看出「今天为什么没打卡」。
+  // **不参与任何判定**（isDayComplete 只看 signed && drawDone），避免变成「永久停用」式的状态泄漏。
+  // 跨日清理沿用现有机制：accounts 整体按日期清空，新周期自动恢复。
+  if (reporter.periodEnded) entry.periodEnded = true;
   // 抽奖次数是累计值，而 main 的循环里已经 merge 过一次（本轮中途落盘），
   // 之后 applyResults 还会再 merge 一次 —— 必须去重，否则 drawn 每轮翻倍
   if (reporter.draws > 0 && !mergedReporters.has(reporter)) {
@@ -2589,6 +2652,168 @@ async function selfcheck() {
     check('share-fail-draw-num-once', drawNumCalls2, 1);   // 分享失败就不重查
     checkTrue('share-fail-notice-no-alert', !matchesAlertRouting(`${renderSummary([repShareFail]).title}\n${renderSummary([repShareFail]).content}`));
 
+    // 14.17) 打卡周期结束（code=1000007032）：本期已满 7 天 / 服务端明示周期结束
+    //        现网证据：面板日志 zgyd_qd7/2026-12-16-08-35-00-031.log（12-15 打满 7/7，
+    //        12-16 起 templatePrize 回 1000007032「签到周期已结束」）。
+    //        旧行为：归类成 business → 复核未签 → 抛错 → 退出码 1 → 每天两轮告警。
+    //        契约：这是**正常终态** —— ok=true、errors=[]、跳过抽奖、文案不命中告警关键词。
+
+    // 14.17a) 纯函数：码分类（变异：把 1000007032 从 CODE_PERIOD_ENDED 删掉 → 转红）
+    check('period-code-classify', classifyClockInCode('1000007032'), 'ended');
+    checkTrue('period-code-not-business', classifyClockInCode('1000007032') !== 'business');
+    // ended 与其它三档互不重叠
+    check('period-code-not-ok', classifyClockInCode('1000007032') === 'ok', false);
+    check('period-code-not-done', classifyClockInCode('1000007032') === 'done', false);
+    // 相邻码不受影响
+    check('period-code-still-done', classifyClockInCode('1000007034'), 'done');
+    check('period-code-still-business', classifyClockInCode('500'), 'business');
+
+    // 14.17b) 纯函数：本期是否已满（7 条 → true，6 条 → false，非数组 → false）
+    const sevenDays = ['20261209', '20261210', '20261211', '20261212', '20261213', '20261214', '20261215'];
+    check('period-is-complete-7', isPeriodComplete(sevenDays), true);
+    check('period-is-complete-6', isPeriodComplete(sevenDays.slice(0, 6)), false);
+    check('period-is-complete-empty', isPeriodComplete([]), false);
+    check('period-is-complete-undefined', isPeriodComplete(undefined), false);
+    check('period-is-complete-8', isPeriodComplete([...sevenDays, '20261216']), true);
+    check('period-is-complete-target', isPeriodComplete(sevenDays.slice(0, 3), 3), true);
+
+    // 14.17c) 前置判据：clockInDateList 7 条 → **零写请求**（不发 templatePrize、不发抽奖）
+    //         变异：注释掉 runAccount 里的 isPeriodComplete 分支 → 本条转红
+    //         （会落回正常打卡分支，hits 里就会出现 TEMPLATE_PRIZE_PATH）
+    const periodHits = [];
+    const reqPeriodPre = async (req) => {
+      periodHits.push(req.path);
+      if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
+      if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
+      if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: sevenDays, taskCompleted: '1' } });
+      throw new Error(`本期已满不该再发写请求: ${req.path}`);
+    };
+    const repPeriodPre = await runAccount(fakeAccount, 0, cfg, { request: reqPeriodPre, sleep: () => {} });
+    check('period-precheck-no-write', periodHits.includes(TEMPLATE_PRIZE_PATH), false);
+    check('period-precheck-no-draw', periodHits.includes(DRAW_NUM_PATH), false);
+    check('period-precheck-no-draw-orders', periodHits.includes(ORDER_LIST_PATH), false);
+    check('period-precheck-hits', periodHits, [LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH]);
+    check('period-precheck-period-ended', repPeriodPre.periodEnded, true);
+    check('period-precheck-ok', repPeriodPre.ok, true);
+    check('period-precheck-errors', repPeriodPre.errors.length, 0);
+    check('period-precheck-signed', repPeriodPre.signed, true);
+    check('period-precheck-drawDone', repPeriodPre.drawDone, true);
+    checkTrue('period-precheck-line', repPeriodPre.lines.some((l) => l.includes('本期 7 天打卡已满')));
+    checkTrue('period-precheck-draw-skip-line', repPeriodPre.lines.some((l) => l.includes('⏭️ 本期抽奖随打卡周期一并结束')));
+
+    // 14.17c2) QD7_CLOCKIN=0 + clockInDateList 7 条：用户显式关闭打卡必须优先于周期判据。
+    //          变异：把 !cfg.clockIn 移回 isPeriodComplete 之后 → 本条转红
+    //          （会落入 periodEnded 分支，把从未签到的账号伪造成 signed=true）
+    const periodOffHits = [];
+    const reqPeriodOff = async (req) => {
+      periodOffHits.push(req.path);
+      if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
+      if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
+      if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: sevenDays, taskCompleted: '1' } });
+      throw new Error(`QD7_CLOCKIN=0 不该再发请求: ${req.path}`);
+    };
+    const repPeriodOff = await runAccount(fakeAccount, 0, { ...cfg, clockIn: false, draw: false }, { request: reqPeriodOff, sleep: () => {} });
+    check('period-clockin-off-skipped', repPeriodOff.skippedClockIn, true);
+    check('period-clockin-off-not-ended', repPeriodOff.periodEnded, false);
+    check('period-clockin-off-not-signed', repPeriodOff.signed, false);
+    check('period-clockin-off-no-write', periodOffHits.includes(TEMPLATE_PRIZE_PATH), false);
+
+    // 14.17d) 返回码兜底：list 为空 + templatePrize 回 1000007032 → 仍判成功
+    //         变异：删掉 CODE_PERIOD_ENDED 或去掉 attempt.kind==='ended' 分支 → 本条转红
+    const periodFallbackHits = [];
+    const reqPeriodFb = async (req) => {
+      periodFallbackHits.push(req.path);
+      if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
+      if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
+      if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: [], taskCompleted: '1' } });
+      if (req.path === TEMPLATE_PRIZE_PATH) return route({ code: '1000007032', message: '签到周期已结束' });
+      throw new Error(`周期结束不该再发抽奖请求: ${req.path}`);
+    };
+    const repPeriodFb = await runAccount(fakeAccount, 0, cfg, { request: reqPeriodFb, sleep: () => {} });
+    check('period-code-fallback-ok', repPeriodFb.ok, true);
+    check('period-code-fallback-errors', repPeriodFb.errors.length, 0);
+    check('period-code-fallback-signed', repPeriodFb.signed, true);
+    check('period-code-fallback-period-ended', repPeriodFb.periodEnded, true);
+    check('period-code-fallback-not-unverified', repPeriodFb.unverified, false);
+    check('period-code-fallback-drawDone', repPeriodFb.drawDone, true);
+    check('period-code-fallback-no-draw', periodFallbackHits.includes(DRAW_NUM_PATH), false);
+    // 兜底路径零二次复核：CLOCKIN_QUERY_PATH 只在 [3] 被调用一次，ended 判定提前到 verify 之前
+    check('period-code-fallback-verify-once', periodFallbackHits.filter((p) => p === CLOCKIN_QUERY_PATH).length, 1);
+    checkTrue('period-code-fallback-line', repPeriodFb.lines.some((l) => l.includes('本期打卡周期已结束')));
+    // 兜底分支不应出现任何「失败/未生效/不一致」式的旧文案
+    check('period-code-fallback-no-fail-line', repPeriodFb.lines.some((l) => l.includes('未生效') || l.includes('状态不一致')), false);
+
+    // 14.17e) 通知文案不命中告警路由（否则「本期已满」会被灌进失效提醒 Bot）
+    const sumPeriodPre = renderSummary([repPeriodPre]);
+    check('period-notice-clean', matchesAlertRouting(`${sumPeriodPre.title}\n${sumPeriodPre.content}`), false);
+    const sumPeriodFb = renderSummary([repPeriodFb]);
+    check('period-notice-clean-fallback', matchesAlertRouting(`${sumPeriodFb.title}\n${sumPeriodFb.content}`), false);
+    // 显式禁词断言必须同时覆盖前置与兜底两条路径（matchesAlertRouting 本身不含「需要处理」）
+    const PERIOD_ALERT_WORDS = ['已失效', '失效', '重新登录', '发生异常', '需要处理', '异常'];
+    for (const [name, rep] of [['precheck', repPeriodPre], ['fallback', repPeriodFb]]) {
+      const sum = renderSummary([rep]);
+      check(`period-notice-no-alert-words-${name}`,
+        PERIOD_ALERT_WORDS.filter((k) => `${sum.title}\n${sum.content}`.includes(k)), []);
+    }
+    // 标题/首行走「完成 N/N」而不是「未完成」：失败时 renderSummary 的首行是「⚠️ N 个账号未完成」
+    checkTrue('period-notice-title-done', sumPeriodPre.content.startsWith('完成 1/1'));
+    checkTrue('period-notice-title-done-tag', sumPeriodPre.title.includes('1/1'));
+    check('period-notice-no-unfinished', sumPeriodPre.content.includes('未完成'), false);
+    checkTrue('period-notice-body-hint', sumPeriodPre.content.includes('本期 7 天打卡已满'));
+
+    // 14.17f) 状态文件：periodEnded 落盘 + 当日视为完成（同日第二轮零请求）
+    //         变异：删掉 [6] 的 periodEnded gate（唯一置 drawDone 处）→ period-state-complete 转红
+    const stPeriod = emptyState(ymdShanghai());
+    const entryPeriod = mergeResult(stPeriod, repPeriodPre, ymdShanghai());
+    check('period-state-complete', isDayComplete(entryPeriod, ymdShanghai(), { draw: true }), true);
+    check('period-state-flag', entryPeriod.periodEnded, true);
+    check('period-state-signed', entryPeriod.signed, true);
+    check('period-state-drawDone', entryPeriod.drawDone, true);
+    // 幂等：再 merge 一次不改变结论（第二轮仍零请求、零通知）
+    mergeResult(stPeriod, repPeriodPre, ymdShanghai());
+    check('period-state-idempotent', isDayComplete(stPeriod.accounts[fakeAccount.fp], ymdShanghai(), { draw: true }), true);
+    // periodEnded **不参与判定**：只有它、没有 signed/drawDone 时不算完成（防止状态泄漏成「永久停用」）
+    check('period-state-alone-not-complete', isDayComplete({ date: ymdShanghai(), periodEnded: true }, ymdShanghai(), { draw: true }), false);
+    // 跨日自愈：新一天没有 signed/drawDone 就不算完成（新周期自动恢复打卡）。
+    // 用两个固定历史日期对比，**不依赖运行时 ymdShanghai**（否则写死的未来日期会变成时间炸弹）
+    const entryFixed = { date: '20260101', signed: true, drawDone: true };
+    check('period-state-same-day', isDayComplete(entryFixed, '20260101', { draw: true }), true);
+    check('period-state-next-day', isDayComplete(entryFixed, '20260102', { draw: true }), false);
+
+    // 14.17g) 回归：正常打卡（code=0 + 复核已签）行为不变，periodEnded 必须为 false
+    check('period-regress-normal-not-ended', runReporter.periodEnded, false);
+    check('period-regress-normal-ok', runReporter.ok, true);
+
+    // 14.17h) 字面复现 2026-12-16 现网场景：clockInDateList **7 天** + templatePrize 本该回 1000007032。
+    //        与 14.17c 的区别：这里把写接口的应答也桩成「签到周期已结束」，
+    //        断言的是「即便服务端会那样回答，我们也不去问」（零写请求）。
+    //        契约：ok=true、errors=[]、通知正文无告警关键词（main 的 branch 2 在全 ok 时给退出码 0）。
+    const liveHits = [];
+    let liveTemplatePrizeCalled = false;
+    const reqLive1216 = async (req) => {
+      liveHits.push(req.path);
+      if (req.path === LOGIN_PATH) return { httpStatus: 200, setCookies: [], text: JSON.stringify({ code: '0', data: { token: '000_fakefakefakefakefakefakefakefake', provinceCode: '571', maskedMobile: '139****0002' } }) };
+      if (req.path === GROWTH_PATH) return route({ code: '0', data: { level: 'V2' } });
+      if (req.path === CLOCKIN_QUERY_PATH) return route({ code: '0', data: { clockInDateList: sevenDays, taskCompleted: '1' } });
+      if (req.path === TEMPLATE_PRIZE_PATH) {
+        liveTemplatePrizeCalled = true;
+        return route({ code: '1000007032', message: '签到周期已结束' });
+      }
+      throw new Error(`12-16 现网场景不该再发请求: ${req.path}`);
+    };
+    const repLive1216 = await runAccount(fakeAccount, 0, cfg, { request: reqLive1216, sleep: () => {} });
+    const sumLive1216 = renderSummary([repLive1216]);
+    check('period-live1216-template-prize-called', liveTemplatePrizeCalled, false);
+    check('period-live1216-hits', liveHits, [LOGIN_PATH, GROWTH_PATH, CLOCKIN_QUERY_PATH]);
+    check('period-live1216-ok', repLive1216.ok, true);
+    check('period-live1216-errors', repLive1216.errors.length, 0);
+    check('period-live1216-invalid', repLive1216.invalid.length, 0);
+    check('period-live1216-external', repLive1216.external.length, 0);
+    check('period-live1216-unverified', repLive1216.unverified, false);
+    check('period-live1216-notice-clean', matchesAlertRouting(`${sumLive1216.title}\n${sumLive1216.content}`), false);
+    check('period-live1216-notice-no-alert-words', PERIOD_ALERT_WORDS
+      .filter((k) => `${sumLive1216.title}\n${sumLive1216.content}`.includes(k)), []);
+
     // 15) 自检全程离线：上面的真实网络层一次都没被调用
     check('offline-no-transport-hit', netHits.length, 0);
   } finally {
@@ -2641,6 +2866,7 @@ module.exports = {
   resolveConfig,
   pickActivityId,
   isSignedToday,
+  isPeriodComplete,
   classifyClockInCode,
   classifyApiCode,
   decideDrawCount,
