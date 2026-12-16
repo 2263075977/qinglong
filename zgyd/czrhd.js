@@ -105,7 +105,33 @@ const MINT_UA = 'ChinaMobile/12.5.7 (iPhone; iOS 27.0.1; Scale/3.00)';
 // 风控纪律（与 qwhd 一致）：autoLogin 等于一次「App 一键登录」，调多会触发人脸/封 App
 const MINT_MIN_INTERVAL_SEC = 600; // 两次现签至少隔 10 分钟
 const MINT_MAX_PER_DAY = 3; // 每天最多 3 次 —— 正好对应 8/12/18 三场
-const MINT_RISK_SILENCE_SEC = { 233031: 600, 214100: 7200, 214103: 86400, 213245: 7200 };
+// 注意：213245 **不在**这里 —— 它不是风控。用户在 App 内重新登录后通道立刻恢复，
+// 若静默 2 小时，czrhd（一周一场）等于整场报废。2026-12-16 修正，与 qwhd 对齐。
+const MINT_RISK_SILENCE_SEC = { 233031: 600, 214100: 7200, 214103: 86400 };
+
+// 下面两个码**不是**风控、也**不是**模板过期（zgyd/sanri.js 2026-11-25/26 实测）：
+//   213245 = 一键登录旧通道临时不可用（在 App 内正常做一次账号登录后即恢复；重抓模板没用）
+//   110001 = 运营商网络/设备绑定（容器出口做不到）
+// 它们属**外部依赖问题**：不判账号失败、不进 invalid、不改退出码；
+// 文案里不得出现「已失效 / 重新登录 / 过期」，否则会灌进失效提醒 Bot，诱导用户重抓一个不可能成功的模板。
+const MINT_CLOSED_CODES = new Set(['213245']);
+const MINT_NETWORK_CODES = new Set(['110001']);
+const MINT_EXTERNAL_HINT = {
+  213245: '一键登录通道临时不可用（非模板问题，重抓模板无用）',
+  110001: '运营商网络/设备绑定拒绝（容器出口做不到，需手机蜂窝网络）',
+};
+const MINT_EXTERNAL_HOWTO = '下一步: 在手机「中国移动」App 里正常打开一次并完成账号登录，'
+  + '通道恢复后下一轮会自动抢（模板无需重抓）';
+
+// 瞬时故障（网关 5xx / 空响应 / 解不开响应体）：既不是凭证问题也不是模板问题，重试即可恢复。
+// 2026-12-01 qwhd 实测同类：08:30 现签拿到 HTTP 502 → 旧代码归 credential → 推「blob 已失效」灌进失效 Bot，
+// 而 09:04 同一模板立刻签到成功。czrhd 在 2026-12-16 复现了同一个病。
+const MINT_TRANSIENT_RETRY_SEC = [3, 8]; // 失败后重试间隔：共 3 次尝试
+// ⚠️ 这里与 qwhd **不同**：qwhd 每天跑两次、晚上能自愈，所以瞬时故障归 external（普通 Bot、退出码 0）；
+// czrhd 是**一周一场**，一次 502 静默就等于丢掉整周机会 —— 所以必须进告警 Bot 且退出码 1。
+// 但文案只允许命中 `发生异常`，不得出现 `已失效/失效/重新登录/过期`（否则用户会以为模板坏了）。
+const MINT_TRANSIENT_HOWTO = '下一步: 无需操作，通信网关瞬时故障，重跑一次即可（模板无需重抓）';
+const MINT_THROTTLE_HOWTO = '下一步: 无需操作，本轮按限频跳过，下一轮会自动重试（模板无需重抓）';
 
 // 抽奖模块的 rdStatus 语义（照抄前端 bundle，改文案前先核对）
 const RD_STATUS = {
@@ -441,7 +467,25 @@ function mintState(state, yx) {
   return state.mint[yx];
 }
 
+// 静默闸门（纯函数，便于自检）：blocked=true 表示仍在真静默期内；
+// cleared=true 表示清掉了一条「该码已不再静默」的历史记录（旧版曾把 213245 也写进来）。
+function mintBlockGate(ms, now) {
+  if (!(ms.blockedUntil > now)) return { blocked: false, cleared: false };
+  if (MINT_RISK_SILENCE_SEC[ms.blockedCode]) return { blocked: true, cleared: false };
+  const clearedCode = ms.blockedCode;
+  ms.blockedUntil = 0;
+  ms.blockedCode = '';
+  return { blocked: false, cleared: true, clearedCode };
+}
+
 // 现签一张 App 网关会话，返回 appTokenLogin 需要的 token 串
+//
+// 分类判据是「服务端有没有给出明确的拒绝码」，而不是「有没有拿到 cookie」：
+//   有 retCode 且 213245     → mint_closed    （外部依赖，普通 Bot，退出码 0）
+//   有 retCode 且 110001     → mint_network   （同上）
+//   有 retCode 且命中静默表  → credential     （真风控，用户需等待/重登）
+//   有 retCode 但未知        → credential     （兜底：真模板过期必须还能进失效 Bot）
+//   无 retCode 且无 cookie   → 瞬时故障，就地重试 3 次，耗尽 → mint_transient（告警 Bot，退出码 1）
 async function mintAppSession(account, cfg, state) {
   const tpl = account.mint;
   if (!tpl || !tpl.xk) {
@@ -449,70 +493,100 @@ async function mintAppSession(account, cfg, state) {
   }
   const ms = mintState(state, account.yx);
   const now = Math.floor(Date.now() / 1000);
-  if (ms.blockedUntil > now) {
-    throw new CzrhdError('throttled', `现签被风控静默中（${ms.blockedCode}，剩余 ${Math.ceil((ms.blockedUntil - now) / 60)} 分钟）`);
+  const gate = mintBlockGate(ms, now);
+  if (gate.blocked) {
+    throw new CzrhdError('mint_throttle', `现签静默中（${ms.blockedCode}，剩余 ${Math.ceil((ms.blockedUntil - now) / 60)} 分钟）`);
+  }
+  if (gate.cleared) {
+    log(`状态文件里有一条旧版写入的静默记录（code=${gate.clearedCode}），该码已不再静默，已自动清除`);
   }
   if (now - ms.lastTs < MINT_MIN_INTERVAL_SEC) {
-    throw new CzrhdError('throttled', `距上次现签不足 ${MINT_MIN_INTERVAL_SEC / 60} 分钟，本轮跳过`);
+    throw new CzrhdError('mint_throttle', `距上次现签不足 ${MINT_MIN_INTERVAL_SEC / 60} 分钟，本轮跳过`);
   }
   if (ms.count >= MINT_MAX_PER_DAY) {
-    throw new CzrhdError('throttled', `今日现签已达上限 ${MINT_MAX_PER_DAY} 次，本轮跳过`);
+    throw new CzrhdError('mint_throttle', `今日现签已达上限 ${MINT_MAX_PER_DAY} 次，本轮跳过`);
   }
 
-  const ts = String(Date.now());
-  const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
-  const plain = JSON.stringify(tpl);
-  const body = aesEncryptB64(MINT_KEY_REQ, MINT_IV, plain);
-  const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
-  const xs = md5hex(`${MINT_URL}_${plain}_Leadeon/SecurityOrganization`);
-  const jsid = crypto.randomUUID();
-  const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
+  const prevLastTs = ms.lastTs;
+  const prevCount = ms.count;
+  ms.count += 1; // 整轮只计一次（重试不额外消耗当天配额）
+  let lastFail = '';
+  let token = null;
 
-  ms.lastTs = now;
-  ms.count += 1;
-
-  const res = await httpsPostJson(MINT_URL, {
-    timeoutMs: cfg.timeoutMs,
-    headers: {
-      'content-type': 'application/Json',
-      'x-qen': '14',
-      xs,
-      'x-sign': xSign,
-      'x-nonce': nonce,
-      'x-time': ts,
-      'x-token': xToken,
-      'user-agent': MINT_UA,
-      'content-length': Buffer.byteLength(body),
-      cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
-    },
-    body,
-  });
-
-  let retCode = '';
-  let retDesc = '';
-  try {
-    const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV, res.text.replace(/[^A-Za-z0-9+/=]/g, '')));
-    retCode = String(j.retCode || '');
-    retDesc = String(j.retDesc || '');
-  } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
-
-  if (retCode && retCode !== '000000') {
-    const silence = MINT_RISK_SILENCE_SEC[retCode];
-    if (silence) {
-      ms.blockedUntil = now + silence;
-      ms.blockedCode = retCode;
+  for (let attempt = 0; attempt <= MINT_TRANSIENT_RETRY_SEC.length; attempt += 1) {
+    if (attempt > 0) {
+      const waitSec = MINT_TRANSIENT_RETRY_SEC[attempt - 1];
+      logWarn(`⚠️ 现签瞬时故障（${lastFail}），${waitSec}s 后重试（第 ${attempt + 1}/${MINT_TRANSIENT_RETRY_SEC.length + 1} 次）`);
+      await sleep(waitSec * 1000);
     }
-    throw new CzrhdError('credential', `现签失败 retCode=${retCode}(${retDesc})`);
+
+    const ts = String(Date.now());
+    const nonce = String(Math.floor(10000000 + Math.random() * 90000000));
+    const plain = JSON.stringify(tpl);
+    const body = aesEncryptB64(MINT_KEY_REQ, MINT_IV, plain);
+    const xToken = aesEncryptB64(MINT_TOK_KEY, MINT_TOK_IV, `${tpl.xk}_${MINT_PATH}_${ts}_${nonce}`);
+    const xs = md5hex(`${MINT_URL}_${plain}_Leadeon/SecurityOrganization`);
+    const jsid = crypto.randomUUID();
+    const xSign = md5hex(`${xToken}_${ts}_${nonce}_${jsid}`);
+
+    const res = await httpsPostJson(MINT_URL, {
+      timeoutMs: cfg.timeoutMs,
+      headers: {
+        'content-type': 'application/Json',
+        'x-qen': '14',
+        xs,
+        'x-sign': xSign,
+        'x-nonce': nonce,
+        'x-time': ts,
+        'x-token': xToken,
+        'user-agent': MINT_UA,
+        'content-length': Buffer.byteLength(body),
+        cookie: `JSESSIONID=${jsid}; UID=mhrz${crypto.randomBytes(16).toString('hex')}; Comment=SessionServer-unity`,
+      },
+      body,
+    });
+
+    let retCode = '';
+    let retDesc = '';
+    try {
+      const j = JSON.parse(aesDecryptB64(MINT_KEY_RESP, MINT_IV, res.text.replace(/[^A-Za-z0-9+/=]/g, '')));
+      retCode = String(j.retCode || '');
+      retDesc = String(j.retDesc || '');
+    } catch { /* 解不开就只靠 Set-Cookie 判断 */ }
+
+    if (retCode && retCode !== '000000') {
+      // 明确的服务端拒绝码：分类是确定的，不重试
+      const silence = MINT_RISK_SILENCE_SEC[retCode];
+      if (silence) {
+        ms.blockedUntil = now + silence;
+        ms.blockedCode = retCode;
+      }
+      if (MINT_CLOSED_CODES.has(retCode)) {
+        throw new CzrhdError('mint_closed', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+      }
+      if (MINT_NETWORK_CODES.has(retCode)) {
+        throw new CzrhdError('mint_network', `${MINT_EXTERNAL_HINT[retCode]}（retCode=${retCode}）`);
+      }
+      throw new CzrhdError('credential', `现签失败 retCode=${retCode}(${retDesc})`);
+    }
+
+    const setCookie = (res.setCookies || []).find((x) => /JSESSIONID=/.test(x)) || '';
+    token = buildAppToken(setCookie);
+    if (token) {
+      ms.lastTs = now; // 只在成功时写：否则 10 分钟最小间隔会锁死重试
+      const ticket = (/(?:^|;\s*)ticketID=([^;]+)/.exec(setCookie) || [])[1] || '?';
+      log(`✅ 现签网关会话成功（ticketID=${ticket}，今日第 ${ms.count} 次）`);
+      return token;
+    }
+
+    // 没有可用会话又没给明确拒绝码 —— 只可能是网关/网络抖动，重试
+    lastFail = `HTTP ${res.status}${retCode ? `, retCode=${retCode}` : ''}`;
   }
 
-  const setCookie = (res.setCookies || []).find((x) => /JSESSIONID=/.test(x)) || '';
-  const token = buildAppToken(setCookie);
-  if (!token) {
-    throw new CzrhdError('credential', `现签没拿到 JSESSIONID（HTTP ${res.status}${retCode ? `, retCode=${retCode}` : ''}）`);
-  }
-  const ticket = (/(?:^|;\s*)ticketID=([^;]+)/.exec(setCookie) || [])[1] || '?';
-  log(`✅ 现签网关会话成功（ticketID=${ticket}，今日第 ${ms.count} 次）`);
-  return token;
+  // 全部尝试都没成功：回滚限频计数（这不是账号问题，不该耗尽当天次数）
+  ms.count = prevCount;
+  ms.lastTs = prevLastTs;
+  throw new CzrhdError('mint_transient', `通信网关暂时不可用（${lastFail}）`);
 }
 
 /* ------------------------------------------------------------------ */
@@ -791,10 +865,65 @@ async function notify(title, content) {
 /* 单账号流程                                                          */
 /* ------------------------------------------------------------------ */
 
+// 把「换票/现签阶段抛出的错误」分流到 reporter 的对应通道（纯函数，便于自检）。
+// 返回 true 表示已处理（调用方直接 return reporter）；false 表示不认识，应往上抛。
+//
+// 判据是「重跑这一轮有没有可能成功」，不是「是不是外部依赖」：
+//   重跑能好的 → 告警（值得让你点重跑）；重跑也不会好的 → 普通（点了也白点）。
+function classifyAccountError(e, reporter, account) {
+  if (!(e instanceof CzrhdError)) return false;
+
+  // ① 本地限频 / 静默期 / 配额用尽：本轮没做，下轮再来 —— 正常跳过，不进任何告警通道
+  if (e.type === 'throttled' || e.type === 'mint_throttle') {
+    log(`ℹ️ ${e.message}`);
+    reporter.kind = 'skipped';
+    reporter.lines.push(`ℹ️ 本次跳过：${noticeSafe(e.message)}`);
+    return true;
+  }
+
+  // ② 外部依赖（213245 一键登录通道 / 110001 运营商网络）：重跑一定同样失败 →
+  //   不进告警 Bot、不改退出码（否则会训练用户忽略告警），但必须说清「本轮未抢到 + 下一步」
+  if (e.type === 'mint_closed' || e.type === 'mint_network') {
+    logWarn(`${reporter.tag} ⚠️ 本轮未抢到: ${e.message}`);
+    reporter.external = true;
+    reporter.kind = 'external';
+    reporter.lines.push(`⚠️ 本轮未抢到：${noticeSafe(e.message)}`);
+    reporter.lines.push(`   ${MINT_EXTERNAL_HOWTO}`);
+    return true;
+  }
+
+  // ③ 瞬时故障（网关 5xx / 空响应）：**重跑有意义**，而 czrhd 一周只有一场 ——
+  //    必须进告警 Bot（`❌ 发生异常:`）+ 退出码 1，否则整周静默丢券。
+  //    但文案不得含失效词族，否则用户会以为模板坏了。
+  if (e.type === 'mint_transient') {
+    logErr(`${reporter.tag} ❌ 本轮未抢到: ${e.message}`);
+    reporter.failed = true;
+    reporter.kind = 'transient';
+    reporter.lines.push(`❌ 本轮未抢到：${noticeSafe(e.message)}`);
+    reporter.lines.push(`   ${MINT_TRANSIENT_HOWTO}`);
+    return true;
+  }
+
+  // ④ 真凭证失效：进失效提醒 Bot（`已失效` + `重新登录`）
+  if (e.type === 'credential') {
+    logErr(`${reporter.tag} ❌ 换票失败: ${e.message}`);
+    reporter.invalid = true;
+    // 凭证类失败必须覆盖「已失效」「重新登录」——下游 Node-RED 靠这两个词分流到人工
+    const howto = account && account.mint && account.mint.xk
+      ? 'autoLogin 模板可能已过期：请重新在头像页抓一次 autoLogin 请求体，更新 CZRHD_ACCOUNTS 里的 mint'
+      : '请重新登录「中国移动」App 进周三充值日页，重新抓 appTokenLogin 后更新 CZRHD_ACCOUNTS，'
+        + '或干脆补上 mint 模板（以后就不用再抓了）';
+    reporter.lines.push(`❌ 换票凭证已失效，${howto}`);
+    return true;
+  }
+
+  return false;
+}
+
 async function runAccount(account, index, cfg) {
   const tag = `账号${index + 1}(yx=${account.yx})`;
   log(`—— ${tag} 开始（${hhmmShanghai()}，${cfg.write ? '写入模式' : '只读模式'}）`);
-  const reporter = { tag, yx: account.yx, kind: null, lines: [], prizes: [], invalid: false, failed: false };
+  const reporter = { tag, yx: account.yx, kind: null, lines: [], prizes: [], invalid: false, failed: false, external: false };
 
   // 活动只在周三 8:00（新疆/西藏 10:00）开闸，非周三发写请求纯属白消耗：默认只查不发
   const today = nowShanghai().getUTCDay();
@@ -814,24 +943,9 @@ async function runAccount(account, index, cfg) {
     }
     ctx = await mintSessionToken(account, cfg, appToken);
   } catch (e) {
-    if (e instanceof CzrhdError && e.type === 'throttled') {
-      // 限频跳过是**正常**的（手滑多跑一次/同一天多账号），不是凭证问题，不能触发人工分流
-      log(`ℹ️ ${e.message}`);
-      reporter.kind = 'skipped';
-      reporter.lines.push(`ℹ️ 本次跳过：${noticeSafe(e.message)}`);
-      return reporter;
-    }
-    if (e instanceof CzrhdError && e.type === 'credential') {
-      logErr(`${tag} ❌ 换票失败: ${e.message}`);
-      reporter.invalid = true;
-      // 凭证类失败必须覆盖「已失效」「重新登录」——下游 Node-RED 靠这两个词分流到人工
-      const howto = account.mint && account.mint.xk
-        ? 'autoLogin 模板可能已过期：请重新在头像页抓一次 autoLogin 请求体，更新 CZRHD_ACCOUNTS 里的 mint'
-        : '请重新登录「中国移动」App 进周三充值日页，重新抓 appTokenLogin 后更新 CZRHD_ACCOUNTS，'
-          + '或干脆补上 mint 模板（以后就不用再抓了）';
-      reporter.lines.push(`❌ 换票凭证已失效，${howto}`);
-      return reporter;
-    }
+    // 分流逻辑抽成纯函数 classifyAccountError，便于自检驱动**真实装配**而不是手写 reporter
+    const handled = classifyAccountError(e, reporter, account);
+    if (handled) return reporter;
     throw e;
   }
 
@@ -883,7 +997,8 @@ function buildNotice(reporters, cfg) {
   const won = reporters.filter((r) => r.kind === 'won');
   const already = reporters.filter((r) => r.kind === 'already');
   const problems = reporters.filter((r) => r.failed || r.invalid);
-  const quiet = reporters.filter((r) => !won.length && !problems.length
+  const externals = reporters.filter((r) => r.external);
+  const quiet = reporters.filter((r) => !won.length && !problems.length && !r.external
     && ['nochance', 'closed', 'already', 'readonly', 'skipped'].includes(r.kind));
   const skipped = reporters.filter((r) => r.kind === 'skipped');
 
@@ -914,6 +1029,7 @@ function buildNotice(reporters, cfg) {
   else if (won.length) verdict = '✅ 抢到新券';
   else if (already.length) verdict = 'ℹ️ 本周已参与';
   else if (skipped.length) verdict = 'ℹ️ 限频跳过';
+  else if (externals.length) verdict = '⚠️ 本轮未完成（外部依赖）';
   else if (quiet.length === reporters.length) verdict = 'ℹ️ 只读检查完成';
   else verdict = 'ℹ️ 已完成';
 
@@ -1001,7 +1117,8 @@ function fakePost(script) {
 
 async function selfcheck() {
   console.log('czrhd 离线自检');
-  const account = { yx: '9000355298' };
+  // 夹具一律用**虚构值**（quality-guidelines.md：自检里不得出现真实账号值）
+  const account = { yx: '1000000001' };
   const cfg = { write: true, retry: 2, retryMs: 1 };
 
   // 1) 限流码识别
@@ -1062,6 +1179,104 @@ async function selfcheck() {
   const nInvalid = buildNotice([{ tag: '账号1(yx=1)', yx: '1', kind: 'error', invalid: true, failed: true, lines: ['❌ 换票凭证已失效，请重新登录…'], prizes: [] }], cfg);
   check('凭证失效 → 命中告警分流', matchesAlertRouting(nInvalid.title + nInvalid.content), true);
 
+  // ---- 7) 现签失败分类（2026-12-16 新增）---------------------------------
+  // 判据是「服务端有没有给明确拒绝码」，不是「有没有拿到 cookie」。
+
+  // 7.1 码表本身：213245/110001 必须归外部依赖，且 213245 不得再进静默表
+  check('213245 归 mint_closed', MINT_CLOSED_CODES.has('213245'), true);
+  check('110001 归 mint_network', MINT_NETWORK_CODES.has('110001'), true);
+  check('213245 已移出风控静默表', MINT_RISK_SILENCE_SEC['213245'], undefined);
+  check('真风控码 214103 仍在静默表', MINT_RISK_SILENCE_SEC['214103'], 86400);
+
+  // 7.2 静默闸门：纯函数三态
+  const now0 = 1000000;
+  check('gate: 无静默 → 放行', mintBlockGate({ blockedUntil: 0, blockedCode: '' }, now0), { blocked: false, cleared: false });
+  check('gate: 真风控静默 → 拦截', mintBlockGate({ blockedUntil: now0 + 60, blockedCode: '214103' }, now0), { blocked: true, cleared: false });
+  check('gate: 静默已过期 → 放行', mintBlockGate({ blockedUntil: now0 - 1, blockedCode: '214103' }, now0), { blocked: false, cleared: false });
+  // 旧版曾把 213245 写进静默表（2 小时）；升级后必须自动自愈，否则用户重登后还得干等
+  const staleMs = { blockedUntil: now0 + 3600, blockedCode: '213245' };
+  const staleGate = mintBlockGate(staleMs, now0);
+  check('gate: 213245 旧记录 → 自愈放行', [staleGate.blocked, staleGate.cleared, staleGate.clearedCode], [false, true, '213245']);
+  check('gate: 自愈后状态已清空', [staleMs.blockedUntil, staleMs.blockedCode], [0, '']);
+
+  // 7.3 文案隔离：外部依赖类不得命中分流关键词（否则用户会被引去重抓没用的模板）
+  check('外部提示 213245 不含分流词', matchesAlertRouting(MINT_EXTERNAL_HINT['213245']), false);
+  check('外部提示 110001 不含分流词', matchesAlertRouting(MINT_EXTERNAL_HINT['110001']), false);
+  check('外部 howto 不含分流词', matchesAlertRouting(MINT_EXTERNAL_HOWTO), false);
+  check('瞬时 howto 不含分流词', matchesAlertRouting(MINT_TRANSIENT_HOWTO), false);
+  check('限频 howto 不含分流词', matchesAlertRouting(MINT_THROTTLE_HOWTO), false);
+
+  // 7.4 external（213245/110001）：普通 Bot + 退出码 0
+  const nExternal = buildNotice([{
+    tag: '账号1(yx=1)', yx: '1', kind: 'external', external: true, failed: false, invalid: false,
+    lines: [`⚠️ 本轮未抢到：${MINT_EXTERNAL_HINT['213245']}（retCode=213245）`, `   ${MINT_EXTERNAL_HOWTO}`],
+    prizes: [],
+  }], cfg);
+  check('external → 不进告警分流', matchesAlertRouting(nExternal.title + nExternal.content), false);
+  check('external → verdict 写未完成', /未完成/.test(nExternal.title), true);
+  check('external → 标题不写成功', /✅/.test(nExternal.title), false);
+  check('external → 正文无发生异常段', nExternal.content.includes('发生异常'), false);
+
+  // 7.5 transient（502/空响应）：**必须**进告警 Bot（一周一场，静默丢不起）
+  const nTransient = buildNotice([{
+    tag: '账号1(yx=1)', yx: '1', kind: 'transient', failed: true, invalid: false, external: false,
+    lines: ['❌ 本轮未抢到：通信网关暂时不可用（HTTP 502）', `   ${MINT_TRANSIENT_HOWTO}`],
+    prizes: [],
+  }], cfg);
+  const trAll = nTransient.title + nTransient.content;
+  check('transient → 命中告警分流', matchesAlertRouting(trAll), true);
+  check('transient → 命中词只有发生异常', matchesAlertRouting(trAll) && /发生异常/.test(trAll), true);
+  check('transient → 不得写「已失效」', trAll.includes('已失效'), false);
+  check('transient → 不得写「失效」', trAll.includes('失效'), false);
+  check('transient → 不得写「重新登录」', trAll.includes('重新登录'), false);
+  check('transient → 不得写「过期」', trAll.includes('过期'), false);
+  check('transient → 标题不写成功', /✅/.test(nTransient.title), false);
+
+  // 7.6 三档文案不串味：同一份文案不能既像模板坏了又像网关抖动
+  check('三档分流结果互斥', [
+    matchesAlertRouting(nExternal.title + nExternal.content),
+    matchesAlertRouting(trAll),
+    matchesAlertRouting(nInvalid.title + nInvalid.content),
+  ], [false, true, true]);
+
+  // 7.7 「错误 → reporter → buildNotice」全链路（驱动真实装配，不是手写 reporter）
+  // 这一跳最容易漏测：手动构造 reporter 的断言在把 classifyAccountError 改错时仍会全绿。
+  const mkRep = () => ({ tag: '账号1(yx=1)', yx: '1', kind: null, lines: [], prizes: [], invalid: false, failed: false, external: false });
+  const drive = (err, account) => {
+    const rep = mkRep();
+    const handled = classifyAccountError(err, rep, account);
+    return { handled, rep };
+  };
+
+  const dClosed = drive(new CzrhdError('mint_closed', `${MINT_EXTERNAL_HINT['213245']}（retCode=213245）`), { mint: { xk: 'x' } });
+  check('装配 closed → 已处理', dClosed.handled, true);
+  check('装配 closed → kind', dClosed.rep.kind, 'external');
+  check('装配 closed → external 标记', [dClosed.rep.external, dClosed.rep.failed, dClosed.rep.invalid], [true, false, false]);
+
+  const dTrans = drive(new CzrhdError('mint_transient', '通信网关暂时不可用（HTTP 502）'), { mint: { xk: 'x' } });
+  check('装配 transient → 已处理', dTrans.handled, true);
+  check('装配 transient → kind', dTrans.rep.kind, 'transient');
+  // ⚠️ 这三条是核心：transient 必须置 failed（否则退出码 0 + 不进告警），且不得碰 external/invalid
+  check('装配 transient → failed 必须为 true', dTrans.rep.failed, true);
+  check('装配 transient → 不得算 external', dTrans.rep.external, false);
+  check('装配 transient → 不得算 invalid', dTrans.rep.invalid, false);
+
+  const dCred = drive(new CzrhdError('credential', '现签失败 retCode=214103(登录过于频繁)'), { mint: { xk: 'x' } });
+  check('装配 credential → kind/invalid', [dCred.rep.kind, dCred.rep.invalid, dCred.rep.failed, dCred.rep.external], [null, true, false, false]);
+
+  const dThrottle = drive(new CzrhdError('mint_throttle', '距上次现签不足 10 分钟，本轮跳过'), { mint: { xk: 'x' } });
+  check('装配 throttle → kind', [dThrottle.handled, dThrottle.rep.kind, dThrottle.rep.failed], [true, 'skipped', false]);
+
+  check('装配：非 CzrhdError 不接管', drive(new Error('boom'), { mint: { xk: 'x' } }).handled, false);
+  check('装配：未知 type 不接管', drive(new CzrhdError('schema_changed', 'x'), { mint: { xk: 'x' } }).handled, false);
+
+  // 7.8 退出码语义：只有 failed/invalid 置 1（与 main() 末尾的判定式一致）
+  const exitOf = (rep) => (rep.failed || rep.invalid ? 1 : 0);
+  check('退出码 external=0', exitOf(dClosed.rep), 0);
+  check('退出码 transient=1', exitOf(dTrans.rep), 1);
+  check('退出码 credential=1', exitOf(dCred.rep), 1);
+  check('退出码 throttle=0', exitOf(dThrottle.rep), 0);
+
   if (!process.exitCode) console.log('全部通过');
 }
 
@@ -1084,4 +1299,20 @@ async function onFatal(e) {
   } catch { /* 通知本身失败就只剩日志 */ }
 }
 
-module.exports = { drawOnce, buildNotice, isTransientCode, matchesAlertRouting, selfcheck };
+module.exports = {
+  drawOnce,
+  buildNotice,
+  classifyAccountError,
+  CzrhdError,
+  isTransientCode,
+  matchesAlertRouting,
+  mintBlockGate,
+  MINT_CLOSED_CODES,
+  MINT_NETWORK_CODES,
+  MINT_RISK_SILENCE_SEC,
+  MINT_EXTERNAL_HINT,
+  MINT_EXTERNAL_HOWTO,
+  MINT_TRANSIENT_HOWTO,
+  MINT_THROTTLE_HOWTO,
+  selfcheck,
+};
