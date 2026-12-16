@@ -133,6 +133,18 @@ const MINT_TRANSIENT_RETRY_SEC = [3, 8]; // 失败后重试间隔：共 3 次尝
 const MINT_TRANSIENT_HOWTO = '下一步: 无需操作，通信网关瞬时故障，重跑一次即可（模板无需重抓）';
 const MINT_THROTTLE_HOWTO = '下一步: 无需操作，本轮按限频跳过，下一轮会自动重试（模板无需重抓）';
 
+// 换票阶段失败分类（2026-12-16 08:00 二次实测）：
+//   现签成功（ticketID=POD9）后，回调 GET <actUrl>&token=<sid> 返回 HTTP 302 且未下发
+//   HLWHD_SESSION_TOKEN → 旧版一律抛 credential → 通知写「换票凭证已失效，模板可能已过期」，
+//   诱导用户去重抓一个明明有效的模板。
+// 判据：appTokenLogin 已 SUCCESS 就证明凭证被服务端**接受**；之后回调缺 cookie 只能是
+//   回调/网关/sid 侧瞬时问题。只有「未现签 + 服务端明确拒绝」才是真 credential。
+const EXCHANGE_TRANSIENT_RETRY_SEC = [2, 5]; // 共 3 次尝试（总等 7s；8:00 窗口有限，不照抄现签的 [3,8]）
+const EXCHANGE_TRANSIENT_HOWTO = '下一步: 无需重抓模板（凭证已被服务端接受，或本次现签已成功），'
+  + '重跑一次即可；若反复出现请按面板日志里的 HTTP 状态码 / Location 路径排查';
+const EXCHANGE_REJECTED_HOWTO = '下一步: 本次现签已成功（模板有效），换票被服务端明确拒绝，'
+  + '请核对账号 yx/provinceCode 等配置是否与模板匹配；勿急着重抓模板';
+
 // 抽奖模块的 rdStatus 语义（照抄前端 bundle，改文案前先核对）
 const RD_STATUS = {
   0: 'bargain 砍价中',
@@ -593,23 +605,98 @@ async function mintAppSession(account, cfg, state) {
 /* 换票（与 qwhd 同构，只是 cookie 名不同）                              */
 /* ------------------------------------------------------------------ */
 
-async function mintSessionToken(account, cfg, appTokenOverride) {
+// Location 头只留 pathname（query 里可能带 sid/token），并过 redact；只进面板日志，不进通知
+function locationPath(loc) {
+  const raw = String(loc || '').trim();
+  if (!raw) return '';
+  let p = raw;
+  try {
+    p = new URL(raw, BASE).pathname;
+  } catch {
+    p = raw.replace(/[?#].*$/, '');
+  }
+  return redact(p).slice(0, 120);
+}
+
+// 换票失败分类（纯函数，便于自检）。输入：
+//   { minted, stage: 'login'|'appTokenLogin'|'callback', status?, code?, detail? }
+// 返回 { type, message, howto?, code? }。
+// ⚠️ message 不拼服务端 msg（可能含 invalid/过期 等分流词），服务端原文只进面板日志。
+function classifyExchangeFailure(f) {
+  const minted = Boolean(f.minted);
+  const http = f.status === undefined || f.status === null ? '' : `HTTP ${f.status}`;
+  // ① appTokenLogin 给出明确拒绝码
+  if (f.stage === 'appTokenLogin' && f.code) {
+    if (minted) {
+      return {
+        type: 'exchange_rejected',
+        message: `appTokenLogin 明确拒绝（code=${f.code}）；本次现签已成功，模板有效`,
+        howto: EXCHANGE_REJECTED_HOWTO,
+        code: f.code,
+      };
+    }
+    return { type: 'credential', message: `换票被拒(${f.detail || '未知原因'})`, code: f.code };
+  }
+  // ② 回调阶段：appTokenLogin 已 SUCCESS = 凭证被服务端接受，缺 cookie 不可能是模板过期
+  if (f.stage === 'callback') {
+    return {
+      type: 'exchange_transient',
+      message: `换票回调没有下发 ${SESSION_COOKIE}（${http || '无状态码'}）`,
+      howto: EXCHANGE_TRANSIENT_HOWTO,
+    };
+  }
+  // ③ 登录页取 sid
+  if (f.stage === 'login') {
+    if (f.status === 200) {
+      if (minted) {
+        return {
+          type: 'exchange_transient',
+          message: '/qwhdsso/login 页面未含 sid（HTTP 200）；本次现签已成功，非模板问题',
+          howto: EXCHANGE_TRANSIENT_HOWTO,
+        };
+      }
+      return { type: 'credential', message: '/qwhdsso/login 没拿到 sid（HTTP 200）' };
+    }
+    return {
+      type: 'exchange_transient',
+      message: `/qwhdsso/login 响应异常（${http || f.detail || '无状态码'}）`,
+      howto: EXCHANGE_TRANSIENT_HOWTO,
+    };
+  }
+  // ④ 其余（appTokenLogin 非 JSON / 网络失败等，无明确拒绝码）→ 瞬时
+  return {
+    type: 'exchange_transient',
+    message: `${f.stage || '换票'} ${f.detail || http || '异常'}`,
+    howto: EXCHANGE_TRANSIENT_HOWTO,
+  };
+}
+
+async function exchangeSessionOnce(account, cfg, appTokenOverride, minted) {
   const actUrl = activityUrl(account, cfg);
   const loginUrl = `${BASE}/qwhdsso/login?dlwmh=true&actUrl=${encodeURIComponent(actUrl)}`;
+  const fail = (f) => {
+    const c = classifyExchangeFailure({ ...f, minted });
+    throw new CzrhdError(c.type, c.message, { stage: f.stage, minted, code: c.code, howto: c.howto });
+  };
 
   // 1. 登录页里取 sid
-  const page = await httpFetch(loginUrl, {
-    method: 'GET',
-    timeoutMs: cfg.timeoutMs,
-    headers: baseHeaders({ cookie: `qwhd_center_router=ly; yx=${account.yx}` }),
-  });
-  const sidMatch = /QWHDSSOD[0-9A-Za-z]+/.exec(page.text);
-  if (!sidMatch) {
-    throw new CzrhdError('credential', `/qwhdsso/login 没拿到 sid（HTTP ${page.status}）`);
+  let page;
+  try {
+    page = await httpFetch(loginUrl, {
+      method: 'GET',
+      timeoutMs: cfg.timeoutMs,
+      headers: baseHeaders({ cookie: `qwhd_center_router=ly; yx=${account.yx}` }),
+    });
+  } catch (e) {
+    return fail({ stage: 'login', detail: e.message });
+  }
+  const sidMatch = page.status === 200 ? /QWHDSSOD[0-9A-Za-z]+/.exec(page.text) : null;
+  if (page.status !== 200 || !sidMatch) {
+    return fail({ stage: 'login', status: page.status });
   }
   const sid = sidMatch[0];
 
-  // 2. 重放 blob 换票
+  // 2. 重放 blob/现签 token 换票
   const body = {
     token: appTokenOverride || account.ssoToken,
     provinceCode: account.provinceCode,
@@ -621,30 +708,82 @@ async function mintSessionToken(account, cfg, appTokenOverride) {
   if (account.jwtToken) body.jwtToken = account.jwtToken;
   if (account.took !== undefined && account.took !== null) body.took = account.took;
 
-  const login = await httpFetch(`${BASE}/qwhdsso/appTokenLogin?sid=${encodeURIComponent(sid)}`, {
-    method: 'POST',
-    timeoutMs: cfg.timeoutMs,
-    headers: baseHeaders({ referer: loginUrl, cookie: `qwhd_center_router=ly; yx=${account.yx}` }),
-    body: JSON.stringify(body),
-  });
-  const loginJson = parseJson(login.text, 'appTokenLogin');
-  if (loginJson.code !== 'SUCCESS') {
-    // 服务端原文只进面板日志；通知里用自有文案
-    throw new CzrhdError('credential', `换票被拒(${str(loginJson.msg, '未知原因')})`, { code: loginJson.code });
+  let login;
+  try {
+    login = await httpFetch(`${BASE}/qwhdsso/appTokenLogin?sid=${encodeURIComponent(sid)}`, {
+      method: 'POST',
+      timeoutMs: cfg.timeoutMs,
+      headers: baseHeaders({ referer: loginUrl, cookie: `qwhd_center_router=ly; yx=${account.yx}` }),
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    return fail({ stage: 'appTokenLogin', detail: e.message });
+  }
+  let loginJson;
+  try {
+    loginJson = JSON.parse(login.text);
+  } catch {
+    return fail({
+      stage: 'appTokenLogin',
+      status: login.status,
+      detail: `响应非 JSON（HTTP ${login.status}，长度 ${String(login.text || '').length}）`,
+    });
+  }
+  const loginCode = loginJson && loginJson.code !== undefined && loginJson.code !== null
+    ? String(loginJson.code) : '';
+  if (loginCode !== 'SUCCESS') {
+    if (loginCode) {
+      // 服务端原文只进面板日志；通知里用自有文案
+      logWarn(`⚠️ appTokenLogin 被拒 yx=${account.yx} code=${loginCode} msg=${str(loginJson.msg, '无')}`);
+      return fail({ stage: 'appTokenLogin', code: loginCode, detail: str(loginJson.msg, '未知原因') });
+    }
+    return fail({ stage: 'appTokenLogin', status: login.status, detail: `响应缺少 code（HTTP ${login.status}）` });
   }
 
   // 3. 回跳页面拿 session cookie
-  const back = await httpFetch(`${actUrl}&token=${encodeURIComponent(sid)}`, {
-    method: 'GET',
-    timeoutMs: cfg.timeoutMs,
-    headers: baseHeaders({ cookie: `qwhd_center_router=ly; yx=${account.yx}` }),
-  });
+  let back;
+  try {
+    back = await httpFetch(`${actUrl}&token=${encodeURIComponent(sid)}`, {
+      method: 'GET',
+      timeoutMs: cfg.timeoutMs,
+      headers: baseHeaders({ cookie: `qwhd_center_router=ly; yx=${account.yx}` }),
+    });
+  } catch (e) {
+    return fail({ stage: 'callback', detail: e.message });
+  }
   const sessionToken = findCookie(back.headers, SESSION_COOKIE);
   if (!sessionToken) {
-    throw new CzrhdError('credential', `换票回调没有下发 ${SESSION_COOKIE}（HTTP ${back.status}）`);
+    const locRaw = String(back.headers.get('location') || '');
+    logWarn(`⚠️ 换票回调未下发 ${SESSION_COOKIE}（HTTP ${back.status}${locRaw ? `, Location=${locationPath(locRaw)}` : ''}）`);
+    return fail({ stage: 'callback', status: back.status });
   }
   log(`✅ 换票成功 yx=${account.yx} token=${maskSecret(sessionToken)}`);
   return { sessionToken, actUrl };
+}
+
+async function mintSessionToken(account, cfg, appTokenOverride, opts = {}) {
+  const minted = Boolean(opts.minted);
+  const maxAttempt = EXCHANGE_TRANSIENT_RETRY_SEC.length;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxAttempt; attempt += 1) {
+    if (attempt > 0) {
+      const waitSec = EXCHANGE_TRANSIENT_RETRY_SEC[attempt - 1];
+      logWarn(`⚠️ 换票瞬时故障（${lastErr.message}），${waitSec}s 后重试（第 ${attempt + 1}/${maxAttempt + 1} 次）`);
+      await sleep(waitSec * 1000);
+    }
+    try {
+      // 每次重试都重新走完整三步（重新取 sid），不在旧 sid 上重放
+      return await exchangeSessionOnce(account, cfg, appTokenOverride, minted);
+    } catch (e) {
+      if (!(e instanceof CzrhdError) || e.type !== 'exchange_transient') throw e;
+      lastErr = e;
+    }
+  }
+  throw new CzrhdError('exchange_transient', `${lastErr.message}（已重试 ${maxAttempt} 次）`, {
+    stage: lastErr.stage,
+    minted,
+    howto: lastErr.howto || EXCHANGE_TRANSIENT_HOWTO,
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -892,15 +1031,15 @@ function classifyAccountError(e, reporter, account) {
     return true;
   }
 
-  // ③ 瞬时故障（网关 5xx / 空响应）：**重跑有意义**，而 czrhd 一周只有一场 ——
-  //    必须进告警 Bot（`❌ 发生异常:`）+ 退出码 1，否则整周静默丢券。
-  //    但文案不得含失效词族，否则用户会以为模板坏了。
-  if (e.type === 'mint_transient') {
+  // ③ 瞬时故障（网关 5xx / 空响应 / 换票回调缺 cookie / 已现签后的换票拒绝）：
+  //    **重跑有意义**，而 czrhd 一周只有一场 —— 必须进告警 Bot（`❌ 发生异常:`）+ 退出码 1，
+  //    否则整周静默丢券。但文案不得含失效词族，否则用户会以为模板坏了。
+  if (e.type === 'mint_transient' || e.type === 'exchange_transient' || e.type === 'exchange_rejected') {
     logErr(`${reporter.tag} ❌ 本轮未抢到: ${e.message}`);
     reporter.failed = true;
     reporter.kind = 'transient';
     reporter.lines.push(`❌ 本轮未抢到：${noticeSafe(e.message)}`);
-    reporter.lines.push(`   ${MINT_TRANSIENT_HOWTO}`);
+    reporter.lines.push(`   ${e.howto || MINT_TRANSIENT_HOWTO}`);
     return true;
   }
 
@@ -937,11 +1076,13 @@ async function runAccount(account, index, cfg) {
   try {
     // 有 autoLogin 模板就现签一张新会话（免人工）；否则退回静态 blob
     let appToken = account.ssoToken;
+    let minted = false;
     if (account.mint && account.mint.xk) {
       appToken = await mintAppSession(account, cfg, cfg.state);
+      minted = true;
       saveState(cfg.stateFile, cfg.state);
     }
-    ctx = await mintSessionToken(account, cfg, appToken);
+    ctx = await mintSessionToken(account, cfg, appToken, { minted });
   } catch (e) {
     // 分流逻辑抽成纯函数 classifyAccountError，便于自检驱动**真实装配**而不是手写 reporter
     const handled = classifyAccountError(e, reporter, account);
@@ -1277,6 +1418,77 @@ async function selfcheck() {
   check('退出码 credential=1', exitOf(dCred.rep), 1);
   check('退出码 throttle=0', exitOf(dThrottle.rep), 0);
 
+  // ---- 8) 换票阶段失败分类（2026-12-16 08:00 二次修正）-------------------
+  // 现签成功证明模板有效；appTokenLogin 已 SUCCESS 证明凭证被服务端接受 →
+  // 之后回调缺 cookie 不可能是「模板过期」。
+  const ex = (f) => classifyExchangeFailure(f);
+  const hasExpiryWords = (s) => ['已失效', '失效', '重新登录', '过期'].some((w) => s.includes(w));
+
+  const exCb302 = ex({ minted: true, stage: 'callback', status: 302 });
+  check('exchange: 已现签+回调302 → exchange_transient', exCb302.type, 'exchange_transient');
+  check('exchange: 回调302 文案不含失效词族', hasExpiryWords(exCb302.message + (exCb302.howto || '')), false);
+  check('exchange: 回调302 文案不命中告警词', matchesAlertRouting(exCb302.message), false);
+  check('exchange: 未现签+回调302（凭证已被接受）也归 transient',
+    ex({ minted: false, stage: 'callback', status: 302 }).type, 'exchange_transient');
+  check('exchange: 回调502 → exchange_transient',
+    ex({ minted: true, stage: 'callback', status: 502 }).type, 'exchange_transient');
+
+  const exRejMinted = ex({ minted: true, stage: 'appTokenLogin', code: '999999', detail: 'whatever invalid text' });
+  check('exchange: 已现签+明确拒绝 → exchange_rejected', exRejMinted.type, 'exchange_rejected');
+  check('exchange: rejected 文案不带服务端原文', exRejMinted.message.includes('whatever'), false);
+  check('exchange: rejected 文案不命中告警词', matchesAlertRouting(exRejMinted.message), false);
+  const exRejBlob = ex({ minted: false, stage: 'appTokenLogin', code: '999999', detail: 'mock rejected' });
+  check('exchange: 未现签+明确拒绝 → credential', exRejBlob.type, 'credential');
+
+  check('exchange: 登录页502 → exchange_transient',
+    ex({ minted: true, stage: 'login', status: 502 }).type, 'exchange_transient');
+  check('exchange: 已现签但登录页200无sid → exchange_transient',
+    ex({ minted: true, stage: 'login', status: 200 }).type, 'exchange_transient');
+  check('exchange: 未现签且登录页200无sid → credential',
+    ex({ minted: false, stage: 'login', status: 200 }).type, 'credential');
+  check('exchange: appTokenLogin 非JSON → exchange_transient',
+    ex({ minted: true, stage: 'appTokenLogin', status: 502, detail: '响应非 JSON（HTTP 502，长度 12）' }).type, 'exchange_transient');
+  check('exchange: 网络失败 → exchange_transient',
+    ex({ minted: true, stage: 'login', detail: '请求失败: 超时 15000ms' }).type, 'exchange_transient');
+
+  check('exchange howto(transient) 不含分流词', matchesAlertRouting(EXCHANGE_TRANSIENT_HOWTO), false);
+  check('exchange howto(rejected) 不含分流词', matchesAlertRouting(EXCHANGE_REJECTED_HOWTO), false);
+  check('exchange 重试表非空', EXCHANGE_TRANSIENT_RETRY_SEC.length > 0, true);
+  check('exchange 重试总等待 < 60s 抽奖窗口',
+    EXCHANGE_TRANSIENT_RETRY_SEC.reduce((a, b) => a + b, 0) < 60, true);
+  check('exchange 重试表引脚', EXCHANGE_TRANSIENT_RETRY_SEC, [2, 5]);
+
+  // 8.1 全链路：classifyAccountError 真实装配 + buildNotice
+  const dExCb = drive(new CzrhdError('exchange_transient', `${exCb302.message}（已重试 2 次）`, { howto: exCb302.howto }), { mint: { xk: 'x' } });
+  check('装配 exchange_transient → 已处理', dExCb.handled, true);
+  check('装配 exchange_transient → failed/invalid/kind',
+    [dExCb.rep.failed, dExCb.rep.invalid, dExCb.rep.kind], [true, false, 'transient']);
+  const nExCb = buildNotice([dExCb.rep], cfg);
+  const exCbAll = nExCb.title + nExCb.content;
+  check('装配 exchange_transient → 命中告警分流', matchesAlertRouting(exCbAll), true);
+  check('装配 exchange_transient → 命中词仅发生异常、无失效词族',
+    [/发生异常/.test(exCbAll), hasExpiryWords(exCbAll)], [true, false]);
+  check('装配 exchange_transient → 退出码 1', exitOf(dExCb.rep), 1);
+
+  const dExRej = drive(new CzrhdError('exchange_rejected', exRejMinted.message, { howto: exRejMinted.howto }), { mint: { xk: 'x' } });
+  check('装配 exchange_rejected → failed/invalid/kind',
+    [dExRej.rep.failed, dExRej.rep.invalid, dExRej.rep.kind], [true, false, 'transient']);
+  const nExRej = buildNotice([dExRej.rep], cfg);
+  const exRejAll = nExRej.title + nExRej.content;
+  check('装配 exchange_rejected → 命中告警分流且无失效词族',
+    [matchesAlertRouting(exRejAll), hasExpiryWords(exRejAll)], [true, false]);
+  check('装配 exchange_rejected → 退出码 1', exitOf(dExRej.rep), 1);
+
+  // 8.2 回归保护：未现签 / 真拒绝仍必须进失效 Bot
+  const dExCred = drive(new CzrhdError('credential', exRejBlob.message, { code: '999999' }), { ssoToken: 'x', provinceCode: '1' });
+  check('装配 blob 凭证被拒 → invalid/failed', [dExCred.rep.invalid, dExCred.rep.failed], [true, false]);
+  const nExCred = buildNotice([dExCred.rep], cfg);
+  const exCredAll = nExCred.title + nExCred.content;
+  check('装配 blob 凭证被拒 → 命中失效分流', matchesAlertRouting(exCredAll), true);
+  check('装配 blob 凭证被拒 → 含已失效+重新登录',
+    [/已失效/.test(exCredAll), /重新登录/.test(exCredAll)], [true, true]);
+  check('装配 blob 凭证被拒 → 退出码 1', exitOf(dExCred.rep), 1);
+
   if (!process.exitCode) console.log('全部通过');
 }
 
@@ -1303,6 +1515,7 @@ module.exports = {
   drawOnce,
   buildNotice,
   classifyAccountError,
+  classifyExchangeFailure,
   CzrhdError,
   isTransientCode,
   matchesAlertRouting,
@@ -1314,5 +1527,8 @@ module.exports = {
   MINT_EXTERNAL_HOWTO,
   MINT_TRANSIENT_HOWTO,
   MINT_THROTTLE_HOWTO,
+  EXCHANGE_TRANSIENT_RETRY_SEC,
+  EXCHANGE_TRANSIENT_HOWTO,
+  EXCHANGE_REJECTED_HOWTO,
   selfcheck,
 };
