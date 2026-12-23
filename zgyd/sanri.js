@@ -332,6 +332,11 @@ const CODE_CREDENTIAL = '40';             // 顶层凭证类业务码（code:"40
 // 判定用 explain==='SCORE_REFUSE' 或 risk===true，**不要**只看 code:-1 或 message 文案
 // （code:-1 是通用失败码，message 是给人看的自由文本，都可能变）。
 const CODE_SIGN_ALREADY = '-9014';   // 签到幂等：本日已签到（2026-11-29 实测）
+// 累计签到上限（2026-12-23 实测）：{"resultCode":-9016,"msg":"周期规则内已达到累计签到上限"}
+// 与 qd7 的 1000007032「签到周期已结束」同属**生命周期终态**：本期累计天数已打满，
+// 服务端按周期规则拒绝继续签到 —— 不是脚本故障、不是凭证失效、也不是网络问题。
+// 不接这一条会落 UNKNOWN → 判失败 + 退出码 1 + 每天一条看不懂的「签到失败」通知。
+const CODE_SIGN_LIMIT = '-9016';
 // 「活动太火爆啦，请稍后重试」（2026-12-02 实测 residueLotteryCount 返回 code=999）。
 // 语义来自服务端原文（明确写了「稍后重试」），**不是**从自由文本猜的语义：
 // 它和 429/502 同一类（瞬时），旧代码归 UNKNOWN → 整轮报失败、退出码 1，纯噪声。
@@ -1538,6 +1543,9 @@ function classify(family, res) {
     // 签到幂等：本日已签到（实测 -9014「本日已签到,次日再来签到吧」）。
     // 归 OK 但用独立码表达，调用方据此走「already」分支（不重复签到、不算失败）。
     if (code === CODE_SIGN_ALREADY) return done(KIND.OK, code, '本日已签到');
+    // 累计上限：同 -9014 的写法 —— 归 OK（这条消息本身不是错误）但保留 code，
+    // 调用方据此走「limit」分支（本期已打满，今天确实没得签）。
+    if (code === CODE_SIGN_LIMIT) return done(KIND.OK, code, '本期累计签到已达上限');
     return done(KIND.UNKNOWN, code, '未知业务码');
   }
 
@@ -1734,6 +1742,11 @@ async function doSign(account, cfg, deps = {}) {
   // 还会让状态文件写 signDone=true（重跑时不再尝试）。
   if (cls.code === CODE_SIGN_ALREADY) {
     return { kind: 'already', cls, certain: true };
+  }
+  // 累计上限必须**先判**（同 -9014）：classify 结果是 OK，但它不是「本次签到成功」——
+  // 走 ok 分支会触发回读复核，把服务端的生命周期终态报成「签到成功」（假成功）。
+  if (cls.code === CODE_SIGN_LIMIT) {
+    return { kind: 'limit', cls, certain: true };
   }
   if (cls.ok) {
     // 成功响应 data 是本次发放的奖励数组（skuId/awardName/hasNum）
@@ -2226,6 +2239,9 @@ async function runAccount(account, index, cfg, deps = {}) {
 
   // ---- 2. 签到（signToday === true 时**绝对不能**发 task/sign）---------
   let signDone = false;
+  // 本期累计已打满（-9016）：终态，不是本次签成功。用于压掉「签到档位」文案（用户已到上限，
+  // 再说「需到兑换专区抽取」是误导），但 signDone 仍要置 true —— 今日确实无可签，重跑零请求。
+  let signLimit = false;
   let accumulate = sign.info.accumulateCount;
   if (sign.info.signToday) {
     signDone = true;
@@ -2285,6 +2301,15 @@ async function runAccount(account, index, cfg, deps = {}) {
         } else {
           reporter.lines.push('✅ 服务端提示今日已签到（幂等码未实测，按成功处理；面板日志里有原文）');
         }
+      } else if (signed.kind === 'limit') {
+        // 本期累计已打满：服务端明示的生命周期终态，属正常结束而非失败。
+        // 文案不得命中 ALERT_KEYWORDS（失效 / 重新登录 / 发生异常 / invalid / expired），
+        // 否则这条本来就该进普通 Bot 的通知会被灌进失效提醒 Bot（logging-and-notify.md）。
+        signLimit = true;
+        signDone = true;
+        reporter.signState = 'limit';
+        log(`${tag} ℹ️ 本期累计签到已达上限（code=${signed.cls.code}），今日无需签到`);
+        reporter.lines.push(`ℹ️ 本期累计签到已达上限（code=${signed.cls.code}），今日无需签到`);
       } else if (signed.kind === 'dry_run') {
         reporter.signState = 'dry_run';
         reporter.lines.push('ℹ️ 只读模式：本次应签到，但未发 task/sign');
@@ -2314,7 +2339,7 @@ async function runAccount(account, index, cfg, deps = {}) {
   //   第 1 天：奖励**直接到账**，自动进卡包 —— 可以说「直发」。
   //   第 2 天起：档位奖励/抽奖资格需要用户**到兑换专区抽取**，签到本身不发奖 ——
   //   以前一句「签到直发：…（自动进卡包，无需领券）」会把抽奖资格说成已到账，误导用户不去抽。
-  const award = signDone ? findSignAward(sign.info.skuList, accumulate) : null;
+  const award = signDone && !signLimit ? findSignAward(sign.info.skuList, accumulate) : null;
   if (award) {
     const name = noticeSafe(award.name);
     if (award.signDays === 1) {
@@ -2916,6 +2941,12 @@ async function selfcheck() {
   check('const-sign-already', CODE_SIGN_ALREADY, '-9014');
   check('cls-sign-already-is-ok', C('task', { resultCode: -9014, msg: '本日已签到,次日再来签到吧' }).ok, true);
   check('cls-sign-already-code-kept', C('task', { resultCode: -9014, msg: 'x' }).code, '-9014');
+  // 累计签到上限（2026-12-23 实测）：生命周期终态，必须归 OK 且保留 code，
+  // 否则落 UNKNOWN → 判失败 + 退出码 1 + 失效类通知。
+  check('const-sign-limit', CODE_SIGN_LIMIT, '-9016');
+  check('cls-sign-limit-is-ok', C('task', { resultCode: -9016, msg: '周期规则内已达到累计签到上限' }).ok, true);
+  check('cls-sign-limit-code-kept', C('task', { resultCode: -9016, msg: 'x' }).code, '-9016');
+  check('cls-sign-limit-msg-not-unknown', C('task', { resultCode: -9016, msg: '周期规则内已达到累计签到上限' }).msg.includes('未知业务码'), false);
   check('sign-awards-filter-nameless', extractSignAwards({ json: { resultCode: 0, data: [{ skuId: 1 }] } }), []);
   check('const-activities', DEFAULT_ACTIVITIES.map((a) => [a.id, a.gateDays]), [[17788, 2], [17789, 3], [17790, 3]]);
   check('gate-met', describeGate({ gateDays: 2 }, 2), '已满足累计 2 天');
@@ -3158,6 +3189,39 @@ async function selfcheck() {
     check('idle-sign-not-done', cfgIdle.state.accounts[FAKE_MASK]?.signDone, false);
     check('idle-sign-line', repIdle.lines.some((l) => l.includes('疑似空转')), true);
     check('idle-sign-verify-reads', hits.filter((p) => p === 'task/getTaskSignInfo').length, 1 + SIGN_VERIFY_ATTEMPTS);
+  }
+
+  // 11c) 本期累计已打满（-9016）：归正常终态 —— 不算失败、signDone 落盘、抽奖照查、通知不进失效分流
+  {
+    const hits = [];
+    const fakeLimit = (req) => {
+      hits.push(req.path);
+      if (req.path === 'task/getTaskSignInfo') {
+        return reply({ resultCode: 0, data: { accumulateCount: 3, signToday: false, skuList: [{ signDays: 3, awardName: '抽话费' }] } });
+      }
+      if (req.path === SIGN_PATH) return reply({ resultCode: -9016, msg: '周期规则内已达到累计签到上限', data: null });
+      if (req.path === 'lottery/residueLotteryCount') return reply({ code: '200', data: 0, success: true });
+      throw new Error(`自检未覆盖的接口: ${req.path}`);
+    };
+    const cfgLimit = makeTestCfg();
+    const repLimit = await runAccount(fakeAccount(16), 0, cfgLimit, authDeps(fakeLimit));
+    check('limit-sign-sent', hits.filter((p) => p === SIGN_PATH).length, 1);
+    check('limit-sign-state', repLimit.signState, 'limit');
+    check('limit-not-failed', repLimit.failed, false);
+    check('limit-not-invalid', repLimit.invalid, false);
+    checkTrue('limit-line', repLimit.lines.some((l) => l.includes('本期累计签到已达上限')));
+    // 已到上限 → 不得再说「签到档位 / 签到直发」（用户没得签，说需去兑换专区抽取是误导）
+    check('limit-no-award-line', repLimit.lines.some((l) => l.includes('签到档位') || l.includes('签到直发')), false);
+    // 抽奖次数与签到独立：仍要查（探针 1 + 三个活动各 1），但次数 0 不发 lottery
+    check('limit-draws-queried', hits.filter((p) => p === 'lottery/residueLotteryCount').length, 4);
+    check('limit-no-draw', hits.filter((p) => p === 'lottery/lottery').length, 0);
+    // signDone=true：今日确实无可签，同日重跑必须零请求（isDayComplete 依赖它）
+    check('limit-sign-done', cfgLimit.state.accounts[FAKE_MASK]?.signDone, true);
+    const ntLimit = buildNotice([repLimit], cfgLimit);
+    const allLimit = `${ntLimit.title}\n${ntLimit.content}`;
+    check('limit-notice-no-alert', matchesAlertRouting(allLimit), false);
+    check('limit-notice-not-failed', ntLimit.title.includes('失败'), false);
+    check('limit-notice-not-rerun', allLimit.includes(RERUN_CMD), false);
   }
 
   // 12) 只读模式：**仍然现签**（①+② 是本次要验证的东西），但不发任何写接口、不落状态文件
